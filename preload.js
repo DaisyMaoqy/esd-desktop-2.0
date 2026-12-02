@@ -1,0 +1,50 @@
+/**
+ * 预加载脚本：用 contextBridge 向渲染进程暴露安全 API。
+ * 渲染进程不能直接访问 Node / child_process，所有串口操作都通过主进程代理。
+ */
+'use strict';
+
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('esdApi', {
+  // 列举串口
+  listPorts: () => ipcRenderer.send('list-ports'),
+  onPorts: callback => ipcRenderer.on('ports-list', (e, ports) => callback(ports)),
+
+  // 启动/停止采集
+  start: cfg => ipcRenderer.send('start采集', cfg),
+  stop: () => ipcRenderer.send('stop采集'),
+
+  // 接收采集子进程消息（status / data / error）
+  onMessage: callback => ipcRenderer.on('worker-message', (e, msg) => callback(msg)),
+
+  // 悬浮窗显示/隐藏切换
+  toggleFloat: () => ipcRenderer.send('toggle-float'),
+
+  // 离子风机联动（模拟演示）：模式切换 / 点动测试 / 状态查询 / 参数回显
+  fanSetMode: mode => ipcRenderer.send('fan-set-mode', mode),
+  fanTest: action => ipcRenderer.send('fan-test', action),
+  // 主进程用 e.reply('fan-state'/'fan-config') 回传，故用 send + once 配对（invoke 需 ipcMain.handle）
+  fanGetState: () => new Promise(resolve => {
+    const handler = (e, state) => { ipcRenderer.removeListener('fan-state', handler); resolve(state); };
+    ipcRenderer.once('fan-state', handler);
+    ipcRenderer.send('fan-get-state');
+  }),
+  fanGetConfig: () => new Promise(resolve => {
+    const handler = (e, cfg) => { ipcRenderer.removeListener('fan-config', handler); resolve(cfg); };
+    ipcRenderer.once('fan-config', handler);
+    ipcRenderer.send('fan-config');
+  }),
+  onFanState: callback => ipcRenderer.on('fan-state', (e, state) => callback(state)),
+
+  // 报警配置（蜂鸣开关 + 黄橙红阈值）：主进程持有真源
+  getAlarmConfig: () => new Promise(resolve => {
+    const handler = (e, cfg) => { ipcRenderer.removeListener('alarm-config', handler); resolve(cfg); };
+    ipcRenderer.once('alarm-config', handler);
+    ipcRenderer.send('alarm-get-config');
+  }),
+  setAlarmConfig: cfg => ipcRenderer.send('alarm-set-config', cfg),
+  onAlarmConfig: callback => ipcRenderer.on('alarm-config', (e, cfg) => callback(cfg)),
+  // 主进程判级后推送的蜂鸣指令（进入红色边沿触发，渲染层只负责播放）
+  onBeep: callback => ipcRenderer.on('alarm-beep', (e, info) => callback(info))
+});

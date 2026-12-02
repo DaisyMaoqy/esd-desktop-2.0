@@ -1,0 +1,63 @@
+{
+  "name": "esd-desktop",
+  "version": "2.0.0",
+  "description": "静电传感器实时数据展示桌面工具 2.0（风机联动模拟演示版）",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "worker:test": "node src/serial-worker.js --mock",
+    "dist": "electron-builder --win"
+  },
+  "author": "中科飞龙",
+  "license": "UNLICENSED",
+  "build": {
+    "appId": "com.zkfl.esdmonitor2",
+    "productName": "静电传感器监测工具 2.0",
+    "asar": false,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "**/*",
+      "!dist/**",
+      "!src/*.png",
+      "!_*.js",
+      "!ESD-CSV/**",
+      "!ESD-CONFIG/**",
+      "!ESD-FanLog/**",
+      "!README.md",
+      "!启动.bat",
+      "!alarm-config.json"
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "esd-monitor-setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052"
+    }
+  },
+  "devDependencies": {
+    "electron": "28.3.3",
+    "electron-builder": "^24.13.3"
+  },
+  "dependencies": {
+    "serialport": "12.0.0"
+  }
+}

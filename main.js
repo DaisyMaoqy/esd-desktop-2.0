@@ -1,0 +1,587 @@
+/**
+ * Electron 主进程
+ * 职责：创建窗口、管理串口采集子进程（spawn）、把子进程消息转发给渲染进程。
+ * 串口解析放在独立 Node 子进程 src/serial-worker.js 里，避开 Electron 原生模块 ABI 问题。
+ */
+'use strict';
+
+const { app, BrowserWindow, ipcMain, screen, Menu } = require('electron');
+const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const esdRules = require('./src/esd-rules.js');           // 判级唯一真源
+const { gradeByVoltage, deriveFanStopV } = esdRules;
+const { FanController } = require('./src/fan-controller.js');
+const { MockFanTransport } = require('./src/fan-transport.js');
+
+let win = null;
+let worker = null;
+let floatWin = null;   // 悬浮监测球窗口
+// 正在走真正的退出流程：此时主窗口 close 不再被拦截（区别“关闭窗口只是隐藏”）。
+let quitting = false;
+// P1-3：主动停止/退出时置位，标记随后到达的 worker exit 是“预期内”的。
+// 预期退出不得当作数据源中断，否则会重启 5s 超时定时器，在 shutdownDone 后误报 DATA_TIMEOUT/FAULT。
+let expectedExit = false;
+
+// P1-5 悬浮球 DPI 双锁：物理尺寸恒定 200×112，DIP 按 scale 反算，zoom 锁住 CSS 视口。
+// 与主板窗 createWindow 的 "DIP 反算 + zoomFactor" 同构；拖拽增量只在主进程乘一次 floatZoom。
+const FLOAT_PHYS_W = 200;
+const FLOAT_PHYS_H = 112;
+let floatDipW = FLOAT_PHYS_W, floatDipH = FLOAT_PHYS_H;
+let floatZoom = 1, floatScale = 1;
+function recomputeFloatMetrics(){
+  floatScale = screen.getPrimaryDisplay().scaleFactor || 1;
+  floatDipW = Math.round(FLOAT_PHYS_W / floatScale);
+  floatDipH = Math.round(FLOAT_PHYS_H / floatScale);
+  floatZoom = floatDipW / FLOAT_PHYS_W;
+}
+
+// ---------- 数据根目录（P2-16）----------
+// 打包后统一放 app.getPath('userData')（%APPDATA%），避免装在 Program Files 时无写权限；
+// 开发时仍放项目根目录，方便就地查看 CSV / 配置。
+function dataRoot() {
+  return app.isPackaged ? app.getPath('userData') : app.getAppPath();
+}
+// 旧版把数据放在 exe 同级；仅用于「读取回退」，避免升级后用户已保存的报警配置丢失。
+function legacyRoot() {
+  return app.isPackaged ? path.dirname(process.execPath) : app.getAppPath();
+}
+
+// ---------- CSV 本地存储 ----------
+// 打包后放 %APPDATA%/<应用名>/ESD-CSV；开发时放项目根目录的 ESD-CSV。
+// 文件名带时间戳与毫秒，避免同一秒内多次启动重名。
+let csvPath = null;   // null 表示未启用
+let csvRowCount = 0;  // P2-1：本次采集写入的数据行数（不含表头与风机事件行），停止时回传界面
+
+function pad(n, len) { return String(n).padStart(len || 2, '0'); }
+
+function csvBaseDir() {
+  return path.join(dataRoot(), 'ESD-CSV');
+}
+
+function openCsv() {
+  const dir = csvBaseDir();
+  try { fs.mkdirSync(dir, { recursive: true }); }
+  catch (e) { sendToRenderer('worker-message', { type: 'error', msg: '创建CSV目录失败：' + e.message }); return; }
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_` +
+                `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}_${pad(d.getMilliseconds(), 3)}`;
+  csvPath = path.join(dir, `ESD_${stamp}.csv`);
+  csvRowCount = 0;   // P2-1：新文件计数归零
+  const header = '\uFEFF时间,报警等级,静电压(V),原始值,温度(℃),湿度(%),风机状态,控制模式,触发事件\n';
+  try {
+    fs.writeFileSync(csvPath, header, 'utf8');
+    sendToRenderer('worker-message', { type: 'csv', file: csvPath });
+  } catch (e) {
+    csvPath = null;
+    sendToRenderer('worker-message', { type: 'error', msg: '创建CSV文件失败：' + e.message });
+  }
+}
+
+function closeCsv() {
+  // P2-1：返回本次写入结果 {file,count} 供 stop采集 回传界面；未启用返回 null。
+  // quitApp/before-quit 调 closeCsv() 忽略返回值即可。
+  const done = csvPath ? { file: csvPath, count: csvRowCount } : null;
+  csvPath = null; csvRowCount = 0;
+  return done;
+}
+
+function csvCell(v) {
+  const s = v == null ? '' : String(v);
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function appendCsv(d) {
+  if (!csvPath || !d) return;
+  const volt = typeof d.value === 'number' ? (d.value * 1000).toFixed(1) : '';
+  const raw = d.raw != null ? d.raw : '';
+  const temp = d.temperature != null ? d.temperature : '';
+  const hum = d.humidity != null ? d.humidity : '';
+  const fan = fanController ? fanController.getState() : null;
+  // 前 6 列顺序保持不变，追加 3 列风机联动信息。
+  const line = `${d.date || ''},${d.level || 0},${volt},${raw},${temp},${hum},` +
+               `${csvCell(fan ? fan.state : '')},${csvCell(fan ? fan.mode : '')},${csvCell(fan ? fan.reason : '')}\n`;
+  try { fs.appendFileSync(csvPath, line, 'utf8'); csvRowCount++; }   // P2-1：成功写一行才计数（不含表头/事件行）
+  catch (e) {
+    sendToRenderer('worker-message', { type: 'error', msg: '写入CSV失败：' + e.message });
+    closeCsv();
+  }
+}
+
+// 状态切换事件写一行 CSV：前 6 列留空，后 3 列填事件对应的风机信息。
+function writeFanEventRow(state, event) {
+  if (!csvPath || !state || !event) return;
+  const text = event.type + ' · ' + (event.message || state.reason || '');
+  const line = `,,,,,,${csvCell(state.state)},${csvCell(state.mode)},${csvCell(text)}\n`;
+  try { fs.appendFileSync(csvPath, line, 'utf8'); }
+  catch (e) { /* 事件行写入失败不影响联动逻辑 */ }
+}
+
+// ---------- 报警配置（主进程持有真源，广播到两个窗口） ----------
+// 打包后放 exe 同级的 ESD-CONFIG 目录；开发时放项目根目录。
+// 阈值同时用于判级（gradeByVoltage）与风机启动线（fanController.config.startV），
+// 保证"红色阈值 = 风机触发线"这一 2.0 语义在阈值可配置后依然成立。
+const DEFAULT_ALARM_CONFIG = { beep: true, t1: 500, t2: 1000, t3: 1500 };
+
+function alarmConfigPath() {
+  return path.join(dataRoot(), 'ESD-CONFIG', 'alarm-config.json');
+}
+
+const ALARM_V_MAX = 3000;   // P2-8：±3000V 量程上限（与弧形色带 ARC_MAX_V 一致）
+function normalizeAlarmConfig(o) {
+  const src = o && typeof o === 'object' ? o : {};
+  // P2-8：后端兜底 clamp 到 [1, 3000]，防止越过量程导致红色永不出现/色带消失仍提示保存成功
+  const positive = (v, d) => (Number.isFinite(v) && v > 0 ? Math.min(ALARM_V_MAX, Math.round(v)) : d);
+  const cfg = {
+    beep: typeof src.beep === 'boolean' ? src.beep : DEFAULT_ALARM_CONFIG.beep,
+    t1: positive(src.t1, DEFAULT_ALARM_CONFIG.t1),
+    t2: positive(src.t2, DEFAULT_ALARM_CONFIG.t2),
+    t3: positive(src.t3, DEFAULT_ALARM_CONFIG.t3)
+  };
+  // 保证 t1 < t2 < t3；再对上界向下收敛，保持严格递增（阈值同时是风机启动线，须 ≤3000）
+  if (cfg.t2 <= cfg.t1) cfg.t2 = cfg.t1 + 1;
+  if (cfg.t3 <= cfg.t2) cfg.t3 = cfg.t2 + 1;
+  if (cfg.t3 > ALARM_V_MAX) cfg.t3 = ALARM_V_MAX;
+  if (cfg.t2 >= cfg.t3) cfg.t2 = cfg.t3 - 1;
+  if (cfg.t1 >= cfg.t2) cfg.t1 = cfg.t2 - 1;
+  return cfg;
+}
+
+let alarmConfig = (function loadAlarmConfig() {
+  try {
+    const p = alarmConfigPath();
+    const legacy = path.join(legacyRoot(), 'ESD-CONFIG', 'alarm-config.json');
+    // P2-16：迁到 userData 后，若新位置尚无配置，回退读取 exe 同级的旧配置，
+    // 保证用户此前保存的阈值/蜂鸣开关在升级后不丢失（首次保存时即写入新位置）。
+    const src = fs.existsSync(p) ? p : (fs.existsSync(legacy) ? legacy : null);
+    if (src) return normalizeAlarmConfig(JSON.parse(fs.readFileSync(src, 'utf8')));
+  } catch (e) {}
+  return { ...DEFAULT_ALARM_CONFIG };
+})();
+
+// 上一帧报警等级，用于蜂鸣边沿触发（主进程判级，故边沿状态也在主进程维护）
+let lastAlarmLevel = 0;
+
+// 把报警阈值映射成 esd-rules 的 levels 参数
+function alarmLevels(cfg) {
+  return { level1: cfg.t1, level2: cfg.t2, level3: cfg.t3 };
+}
+
+// P1-2：停止线派生规则 deriveFanStopV 定义在 esd-rules.js（判级唯一真源），此处直接使用。
+// 红色阈值即风机启动线；停止线按 t3 同步下移，恒满足 1 <= stopV < startV，杜绝振荡。
+
+// 广播配置到两个窗口 + 同步风机启动线/停止线。
+function applyAlarmConfig(cfg, broadcast) {
+  alarmConfig = normalizeAlarmConfig(cfg);
+  fanController.config.startV = alarmConfig.t3;
+  fanController.config.stopV = deriveFanStopV(alarmConfig.t3);
+  if (broadcast) {
+    broadcastAlarmConfig();
+    // P1-4：阈值变更同时改了 startV/stopV，命令级同步广播 fan-state，
+    // 让主界面 fanbar 的启动线/停止线立即刷新（不等下一次状态变化）。
+    broadcastFanState(fanController.getState());
+  }
+}
+
+function broadcastAlarmConfig() {
+  sendToRenderer('alarm-config', alarmConfig);
+  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-alarm-config', alarmConfig);
+}
+
+// ---------- 离子风机联动（模拟验证版） ----------
+// 广播风机状态到主界面与悬浮球；两处 UI 只做展示，不参与判级。
+function broadcastFanState(state) {
+  sendToRenderer('fan-state', state);
+  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-fan-state', state);
+}
+
+// 模拟执行器：日志放 ESD-FanLog/fan.log，同时通过回调把动作送到 UI/CSV。
+const fanTransport = new MockFanTransport({
+  logDir: path.join(dataRoot(), 'ESD-FanLog'),
+  onCommandLog: entry => { sendToRenderer('fan-command', entry); }
+});
+
+// 单个全局状态机实例：所有数据帧串行驱动它，避免多实例状态漂移。
+const fanController = new FanController({
+  rules: esdRules,
+  config: {
+    startV: 1500, stopV: 1200, tOnMs: 800, tOffMs: 3000,
+    tMaxRunMs: 60000, tDataTimeoutMs: 5000, cmdRetry: 3
+  },
+  transport: fanTransport,
+  onStateChange: state => broadcastFanState(state),
+  onEvent: event => {
+    writeFanEventRow(fanController.getState(), event);
+    broadcastFanState(fanController.getState());
+  }
+});
+
+// 启动时把已保存的报警阈值同步到风机启动线/停止线（此处 fanController 已创建）。
+fanController.config.startV = alarmConfig.t3;
+fanController.config.stopV = deriveFanStopV(alarmConfig.t3);
+
+// 停止采集 / 退出时统一做安全停机，清掉数据源超时定时器。
+function stopFanSafely() {
+  if (!fanController || fanController.shutdownDone) return;  // 避免 quit 与 before-quit 重复写安全位
+  expectedExit = true;   // P1-3：接下来 worker 的 exit 是本次主动停止导致的，属预期内
+  fanController.onSourceStatus(false);
+  fanController.shutdown();
+}
+
+// 关键：打包后 process.execPath 指向应用 exe 本身，必须让它以纯 Node 模式运行子进程，
+// 否则 worker.js 会被当成 Electron 界面程序启动而失败。开发/打包两种模式都适用。
+const WORKER_ENV = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+
+function createWindow() {
+  // 双目标固定：物理内容区 1358x835（与现场截图一致）+ CSS 视口 1087x668。
+  // 这样任意系统缩放下：窗口不会超出屏幕、CSS 布局恒定、字体物理大小恒定。
+  // 实现：窗口 DIP = 物理目标 / scaleFactor，再用 zoomFactor 把 CSS 视口拉回 1087x668。
+  //   scale=1    → DIP 1358x835, zoom 1.2493
+  //   scale=1.25 → DIP 1086x668, zoom 0.9991
+  //   scale=1.5  → DIP 905x557,  zoom 0.8326
+  //   scale=2    → DIP 679x418,  zoom 0.6247
+  // 旧方案按 scale 反算锁死物理尺寸，150% 下 CSS 视口缩水到约 905x558 导致排版错乱；
+  // 只固定 CSS 视口(DIP)则 200% 下窗口物理膨胀到 2176x1336 超出屏幕被裁切。本版双锁解决。
+  const scale = screen.getPrimaryDisplay().scaleFactor || 1;
+  const dipW = Math.round(1358 / scale);
+  const dipH = Math.round(835 / scale);
+  const zoom = dipW / 1087;
+  win = new BrowserWindow({
+    width: dipW,
+    height: dipH,
+    resizable: false,
+    title: '静电传感器实时监测工具',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  win.setContentSize(dipW, dipH);
+  win.webContents.setZoomFactor(zoom);
+  win.loadFile(path.join(__dirname, 'src', 'index.html'));
+  // 某些 Electron 版本在 loadFile 时会重置 zoom，加载完成后再确保一次
+  win.webContents.on('did-finish-load', () => {
+    if (win && !win.isDestroyed()) {
+      win.webContents.setZoomFactor(zoom);
+      win.webContents.send('alarm-config', alarmConfig);
+    }
+  });
+  // P2-18：拦截 Ctrl+滚轮缩放，防止 zoom 被写进 Preferences 破坏双锁排版
+  // （body 无滚动需求，拦截不影响任何功能）。
+  win.webContents.on('mouse-wheel', (e) => { e.preventDefault(); });
+  // 像微信：点“×”只隐藏主窗口，程序与悬浮球继续在后台运行；
+  // 只有从悬浮球右键“退出”才走真正关闭流程（quitting=true 时放行）。
+  win.on('close', e => {
+    if (quitting) return;
+    e.preventDefault();
+    win.hide();
+  });
+  // 仅真正销毁时置空；hide 不会触发 closed
+  win.on('closed', () => { win = null; });
+  // 开发时可打开：win.webContents.openDevTools();
+}
+
+// 显示/唤出主窗口：点击悬浮球或菜单“显示主界面”时调用
+function showMainWindow() {
+  if (quitting) return;
+  if (!win || win.isDestroyed()) {
+    createWindow();
+  } else {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  }
+}
+
+// 真正退出：停止采集、关闭 CSV、关掉悬浮球与主窗口，再退出程序
+function quitApp() {
+  if (quitting) return;
+  quitting = true;
+  stopWorker();
+  closeCsv();
+  stopFanSafely();
+  if (floatWin && !floatWin.isDestroyed()) floatWin.close();
+  if (win && !win.isDestroyed()) win.close();
+  app.quit();
+}
+
+// ---------- 悬浮监测球窗口 ----------
+// 无边框、透明、置顶、可拖拽；透明区鼠标穿透，仅卡片区可交互。
+// 只做 UI 渲染 —— 数据由主进程在收到采集数据时通过 float-data 推送，不额外读取串口。
+function createFloatWin() {
+  if (floatWin && !floatWin.isDestroyed()) { floatWin.show(); return; }
+  recomputeFloatMetrics();   // P1-5：每次创建都按当前 scale 反算 DIP/zoom
+  // 首次出现默认停靠主屏右下角：用 workArea（已扣除任务栏）算位置，创建时直接传入 x/y，
+  // 避免先居中再移动造成闪烁。workArea 与窗口 x/y 同为 DIP，无需再做 DPI 换算。
+  const area = screen.getPrimaryDisplay().workArea;
+  const margin = Math.round(24 / floatScale);   // 右下角物理留白恒 24px
+  const initX = Math.round(area.x + area.width - floatDipW - margin);
+  const initY = Math.round(area.y + area.height - floatDipH - margin);
+  floatWin = new BrowserWindow({
+    x: initX,
+    y: initY,
+    width: floatDipW,
+    height: floatDipH,
+    frame: false,                 // 无边框
+    transparent: true,            // 透明背景
+    alwaysOnTop: true,            // 置顶
+    resizable: false,
+    movable: true,
+    skipTaskbar: true,            // 不在任务栏显示
+    hasShadow: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'src', 'float-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  // 更强的置顶层级，全屏应用之上也可见
+  floatWin.setAlwaysOnTop(true, 'screen-saver');
+  floatWin.loadFile(path.join(__dirname, 'src', 'float.html'));
+  floatWin.webContents.setZoomFactor(floatZoom);   // P1-5：loadFile 后立即锁 CSS 视口
+  floatWin.setContentSize(floatDipW, floatDipH);
+  floatWin.webContents.on('did-finish-load', () => {
+    if (floatWin && !floatWin.isDestroyed()) {
+      floatWin.webContents.setZoomFactor(floatZoom);   // 防 loadFile 重置 zoom，再锁一次
+      floatWin.webContents.send('float-alarm-config', alarmConfig);
+    }
+  });
+  // 默认整窗鼠标穿透并转发 mousemove，由渲染进程按卡片区域动态切换
+  floatWin.setIgnoreMouseEvents(true, { forward: true });
+  floatWin.on('closed', () => { floatWin = null; });
+}
+
+// 悬浮窗显示/隐藏切换（默认不显示，由主界面按钮开启）
+function toggleFloatWin() {
+  if (floatWin && !floatWin.isDestroyed()) {
+    if (floatWin.isVisible()) floatWin.hide(); else floatWin.show();
+  } else {
+    createFloatWin();
+  }
+}
+
+// 向悬浮窗推送一帧数据（kV 原值，换算在渲染层做，与主界面一致）
+function sendToFloat(data) {
+  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-data', data);
+}
+
+// ---------- 采集子进程管理 ----------
+function sendToRenderer(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+function stopWorker() {
+  if (worker && !worker.killed) {
+    worker.kill('SIGTERM');
+    worker = null;
+  }
+}
+
+function startWorker(args) {
+  expectedExit = false;   // P1-3：新一轮采集开始，之后的 worker 退出不再是“预期内”
+  lastAlarmLevel = 0;     // 每次启动采集重置蜂鸣边沿：停止瞬间若正处红色，重启后仍能重新响
+  stopWorker();
+  const workerPath = path.join(__dirname, 'src', 'serial-worker.js');
+  worker = spawn(process.execPath, [workerPath, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: WORKER_ENV });
+  // P1-6：捕获本次子进程身份。exit 事件异步到达，快速重启时旧进程的 exit
+  // 会晚于新进程 spawn，若无条件清空 worker / 触发风机中断会误伤新会话。
+  const exitedPid = worker.pid;
+
+  let buf = '';
+  worker.stdout.on('data', chunk => {
+    buf += chunk.toString();
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.type === 'status') {
+          fanController.onSourceStatus(!!msg.connected);  // 数据源在线/离线通知
+          if (!msg.connected) lastAlarmLevel = 0;          // 断开后重置蜂鸣边沿
+        }
+        if (msg.type === 'data' && msg.data) {
+          // 判级唯一真源：按用户配置的阈值判级，覆盖设备上报 level
+          const g = gradeByVoltage(msg.data.value, alarmLevels(alarmConfig));
+          msg.data.level = g.level;
+          // 蜂鸣边沿：等级上升才响，黄1声/橙2声/红3声随指令带上等级；持续同级、降级不响，断开/重连会重置。
+          if (g.level > lastAlarmLevel && g.level >= 1 && alarmConfig.beep) {
+            sendToRenderer('alarm-beep', { level: g.level, absVolt: g.absVolt });
+          }
+          lastAlarmLevel = g.level;
+          fanController.onFrame(msg.data, g.level, g.absVolt);
+          appendCsv(msg.data);          // 主进程直接落盘，不依赖界面
+          sendToFloat(msg.data);        // 推送到悬浮监测球（含 level，悬浮球据此配色）
+        }
+        sendToRenderer('worker-message', msg);
+      }
+      catch (e) { sendToRenderer('worker-message', { type: 'error', msg: '消息解析失败：' + line }); }
+    }
+  });
+  worker.stderr.on('data', chunk => {
+    sendToRenderer('worker-message', { type: 'error', msg: '[worker] ' + chunk.toString().trim() });
+  });
+  worker.on('exit', code => {
+    // P1-6 worker 重启竞态：仅当退出的正是当前全局引用指向的进程时才处理。
+    // 旧进程 exit 不得清空已被新进程替换的 worker 引用，也不得误触发风机数据源中断。
+    if (!worker || worker.pid !== exitedPid) return;
+    // P1-3：仅“意外退出”才当作数据源中断。主动停止时 stopFanSafely() 已置 expectedExit=true，
+    // 此处跳过 onSourceStatus(false)，避免重启 5s 定时器 → 6 秒后误报 DATA_TIMEOUT/FAULT。
+    if (!expectedExit) fanController.onSourceStatus(false);
+    sendToRenderer('worker-message', { type: 'status', connected: false, msg: '采集进程已退出（code ' + code + '）' });
+    worker = null;
+  });
+}
+
+// ---------- IPC ----------
+ipcMain.on('list-ports', () => {
+  // 列举串口用一个短命子进程，结果一次性回传
+  const workerPath = path.join(__dirname, 'src', 'serial-worker.js');
+  const p = spawn(process.execPath, [workerPath, '--list'], { stdio: ['ignore', 'pipe', 'pipe'], env: WORKER_ENV });
+  let out = '';
+  p.stdout.on('data', c => { out += c.toString(); });
+  p.on('close', () => {
+    const lines = out.split('\n').filter(Boolean);
+    let ports = [];
+    for (const l of lines) { try { const m = JSON.parse(l); if (m.type === 'ports') ports = m.ports; } catch (e) {} }
+    if (win) win.webContents.send('ports-list', ports);
+  });
+});
+
+ipcMain.on('start采集', (e, cfg) => {
+  if (cfg.saveCsv) openCsv(); else closeCsv();
+  const args = cfg.mock
+    ? ['--mock']
+    : ['--port', cfg.port, '--baud', String(cfg.baud || 115200), '--slave', String(cfg.slave || 1),
+       '--interval', String(cfg.interval || 1000)];
+  startWorker(args);
+});
+
+ipcMain.on('stop采集', () => {
+  stopWorker();
+  stopFanSafely();   // 先写安全停机事件行，再关文件
+  const done = closeCsv();   // P2-1：回传最终计数
+  if (done) sendToRenderer('worker-message', Object.assign({ type: 'csv-done' }, done));
+});
+
+// ---------- 风机联动 IPC ----------
+ipcMain.on('fan-set-mode', (e, mode) => {
+  broadcastFanState(fanController.setMode(mode));
+});
+ipcMain.on('fan-test', (e, action) => {
+  const result = fanController.test(action);
+  broadcastFanState(fanController.getState());
+  if (e && e.reply) e.reply('fan-command', result);
+});
+ipcMain.on('fan-get-state', e => {
+  if (e && e.reply) e.reply('fan-state', fanController.getState());
+});
+ipcMain.on('fan-config', e => {
+  if (e && e.reply) e.reply('fan-config', fanController.getConfig());
+});
+
+// ---------- 报警配置 IPC ----------
+ipcMain.on('alarm-get-config', e => { if (e && e.reply) e.reply('alarm-config', alarmConfig); });
+ipcMain.on('alarm-set-config', (e, cfg) => {
+  applyAlarmConfig(cfg, true);
+  lastAlarmLevel = 0;   // 阈值变更可能改变等级，重置边沿避免误响/漏响
+  try {
+    const p = alarmConfigPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(alarmConfig, null, 2), 'utf8');
+  } catch (err) {
+    sendToRenderer('worker-message', { type: 'error', msg: '保存报警配置失败：' + err.message });
+  }
+});
+
+// ---------- 悬浮窗 IPC ----------
+ipcMain.on('toggle-float', toggleFloatWin);
+ipcMain.on('float-close', () => {
+  if (floatWin && !floatWin.isDestroyed()) floatWin.hide();
+  // 收起悬浮球时若主窗口也是隐藏的，唤回主界面，避免“无界面但进程仍在”
+  if (win && !win.isDestroyed() && !win.isVisible()) { win.show(); win.focus(); }
+});
+// 透明区穿透：ignore=true 并 forward，渲染进程仍能收到 mousemove 以判断何时恢复交互
+ipcMain.on('float-ignore', (e, ignore) => {
+  if (floatWin && !floatWin.isDestroyed()) floatWin.setIgnoreMouseEvents(!!ignore, { forward: true });
+});
+// 拖拽：按渲染进程报告的增量移动窗口。
+// 必须用 setBounds 每次显式写死宽高：setPosition 在 DPI 缩放（如 125%）下
+// 逐帧移动会让窗口尺寸累积放大，导致悬浮球越拖越大并露出主界面。
+ipcMain.on('float-drag-by', (e, d) => {
+  if (!floatWin || floatWin.isDestroyed() || !d) return;
+  // P1-5：渲染层上报 CSS px 增量，只在主进程乘一次 floatZoom 转 DIP；渲染层不得自行换算。
+  const [x, y] = floatWin.getPosition();
+  floatWin.setBounds({
+    x: Math.round(x + d.dx * floatZoom),
+    y: Math.round(y + d.dy * floatZoom),
+    width: floatDipW,
+    height: floatDipH
+  });
+});
+// 单击悬浮球卡片：唤出主界面（透明区穿透，只有卡片区能收到点击）
+ipcMain.on('float-open-main', showMainWindow);
+// 右键悬浮球卡片：弹出原生菜单
+ipcMain.on('float-context-menu', () => {
+  if (!floatWin || floatWin.isDestroyed()) return;
+  const menu = Menu.buildFromTemplate([
+    { label: '显示主界面', click: showMainWindow },
+    { type: 'separator' },
+    { label: '退出程序', click: quitApp }
+  ]);
+  menu.popup({ window: floatWin });
+});
+
+// ---------- 生命周期 ----------
+// P1-5 / P2-17 共用唯一的 display-metrics-changed 回调：主窗与悬浮球一起重算，
+// 跨不同 DPI 显示器或运行中改缩放都不漂移（不再另起悬浮球专用监听）。
+function onDisplayMetricsChanged(){
+  // 主窗（P2-17）：按 createWindow 同式双锁重算
+  const scale = screen.getPrimaryDisplay().scaleFactor || 1;
+  const dipW = Math.round(1358 / scale), dipH = Math.round(835 / scale);
+  const zoom = dipW / 1087;
+  if(win && !win.isDestroyed()){
+    win.setContentSize(dipW, dipH);
+    win.webContents.setZoomFactor(zoom);
+  }
+  // 悬浮球（P1-5）
+  recomputeFloatMetrics();
+  if(floatWin && !floatWin.isDestroyed()){
+    const area = screen.getPrimaryDisplay().workArea;
+    const margin = Math.round(24 / floatScale);
+    floatWin.webContents.setZoomFactor(floatZoom);
+    const b = floatWin.getBounds();
+    floatWin.setBounds({
+      x: Math.round(Math.max(area.x, Math.min(b.x, area.x + area.width - floatDipW - margin))),
+      y: Math.round(Math.max(area.y, Math.min(b.y, area.y + area.height - floatDipH - margin))),
+      width: floatDipW, height: floatDipH
+    });
+    floatWin.webContents.send('float-alarm-config', alarmConfig);
+    floatWin.webContents.send('float-fan-state', fanController.getState());   // 仅 2.0
+  }
+}
+
+app.whenReady().then(() => {
+  // screen 模块只能在 app ready 之后访问；悬浮球 DPI 参数与显示器变化监听都在这里初始化。
+  recomputeFloatMetrics();
+  screen.on('display-metrics-changed', onDisplayMetricsChanged);
+  createWindow();
+  createFloatWin();   // 应用启动时显示悬浮监测球
+  app.on('activate', () => {
+    showMainWindow();
+    if (!floatWin || floatWin.isDestroyed()) createFloatWin(); else floatWin.show();
+  });
+});
+// 主窗口关闭只是隐藏、悬浮球常驻，正常情况下不会触发；兜底处理异常路径。
+app.on('window-all-closed', () => {
+  if (quitting) return;
+  stopWorker();
+  closeCsv();
+  stopFanSafely();
+  if (process.platform !== 'darwin') app.quit();
+});
+// 任何退出路径（含系统关机、Cmd+Q）都放行窗口关闭并清理采集资源
+app.on('before-quit', () => { quitting = true; stopWorker(); closeCsv(); stopFanSafely(); });

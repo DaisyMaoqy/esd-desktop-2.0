@@ -1,0 +1,21 @@
+/**
+ * 悬浮窗预加载脚本：只暴露展示所需的安全 API，不含任何串口/读取逻辑。
+ * 数据由主进程通过 float-data 通道推送。
+ */
+'use strict';
+
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('floatApi', {
+  onData:      callback => ipcRenderer.on('float-data', (e, d) => callback(d)),
+  setIgnore:   ignore => ipcRenderer.send('float-ignore', ignore),
+  dragBy:      (dx, dy) => ipcRenderer.send('float-drag-by', { dx, dy }),
+  close:       () => ipcRenderer.send('float-close'),
+  // 单击卡片唤出主界面 / 右键卡片弹出菜单（显示主界面、退出）
+  openMain:    () => ipcRenderer.send('float-open-main'),
+  showMenu:    () => ipcRenderer.send('float-context-menu'),
+  // 风机联动状态（2.0 新增，只读展示）
+  onFanState:  callback => ipcRenderer.on('float-fan-state', (e, state) => callback(state)),
+  // 报警配置：悬浮球按主进程下发的 level 配色，阈值变更时据此刷新最近一帧
+  onAlarmConfig: callback => ipcRenderer.on('float-alarm-config', (e, cfg) => callback(cfg))
+});

@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>悬浮监测球</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;width:100%;height:100%;background:transparent;overflow:hidden}
+  body{font-family:"Microsoft YaHei","Segoe UI",sans-serif;-webkit-user-select:none;user-select:none}
+  /* 四周留 6px 透明边：该区域鼠标穿透；卡片区可交互/拖拽 */
+  #card{
+    position:absolute;inset:6px;border-radius:14px;
+    /* 渐变边框：border-box 铺渐变、padding-box 铺内容底色，圆角保持正常 */
+    border:1px solid transparent;
+    background:
+      linear-gradient(145deg,rgba(9,34,66,.94),rgba(5,20,42,.94)) padding-box,
+      linear-gradient(120deg,rgba(0,217,255,.85),rgba(0,150,255,.40) 45%,rgba(0,110,220,.70)) border-box;
+    /* 外发光由近到远多层柔和衰减，过渡更自然 */
+    box-shadow:
+      0 0 5px  rgba(0,200,255,.28),
+      0 0 12px rgba(0,150,240,.18),
+      0 0 22px rgba(0,110,210,.10),
+      inset 0 0 20px rgba(0,110,200,.22);
+    color:#d8ecff;padding:9px 12px 10px;display:flex;flex-direction:column;gap:2px;
+    cursor:move;
+  }
+  .hd{display:flex;align-items:center;gap:6px;height:18px}
+  .hd .dot{width:8px;height:8px;border-radius:50%;background:#7fa8d4;flex:none}
+  .hd .dot.normal{background:#00d9ff;box-shadow:0 0 8px #00d9ff}
+  .hd .dot.warn{background:#ffd23f;box-shadow:0 0 8px #ffd23f}
+  .hd .dot.warn2{background:#ff9f40;box-shadow:0 0 8px #ff9f40}
+  .hd .dot.alarm{background:#ff6273;box-shadow:0 0 8px #ff6273}
+  .hd .ttl{font-size:11px;letter-spacing:1px;color:#7fa8d4;flex:1}
+  /* 右上角风机状态徽标：默认透明底，仅运行/故障点亮，不抢电压主视觉 */
+  .hd .fan{font-size:10px;color:#7fa8d4;white-space:nowrap;display:inline-flex;align-items:center;
+    gap:4px;padding:1px 3px;border-radius:8px;background:transparent;border:1px solid transparent}
+  .hd .fan .fd{width:6px;height:6px;border-radius:50%;background:#7fa8d4;flex:none;box-shadow:none}
+  .hd .fan.on{color:#26f5a5;background:rgba(38,245,165,.10);border-color:rgba(38,245,165,.35)}
+  .hd .fan.on .fd{background:#26f5a5;box-shadow:0 0 6px #26f5a5}
+  .hd .fan.pending{color:#ffd23f;background:transparent;border-color:transparent}
+  .hd .fan.fault{color:#ff6273;background:rgba(255,98,115,.12);border-color:rgba(255,98,115,.40)}
+  .hd .fan.fault .fd{background:#ff6273;box-shadow:0 0 6px #ff6273}
+  .hd .x{border:none;background:transparent;color:#7fa8d4;font-size:15px;line-height:1;
+    cursor:pointer;padding:0;min-width:24px;min-height:24px;display:inline-flex;
+    align-items:center;justify-content:center;margin:-3px -4px -3px 0;
+    -webkit-app-region:no-drag}
+  .hd .x:hover{color:#fff}
+  #fclose:focus-visible{outline:2px solid #00d9ff;outline-offset:1px}
+  .val{display:flex;align-items:baseline;gap:4px;justify-content:center;flex:1}
+  .val b{font-family:Consolas,monospace;font-size:32px;font-weight:700;color:#00d9ff;
+    font-variant-numeric:tabular-nums;line-height:1}
+  .val span{font-size:12px;color:#7fa8d4}
+  .meta{display:flex;justify-content:space-between;font-size:11px;color:#7fa8d4}
+  .meta b{color:#d8ecff;font-weight:600;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<div id="card" title="单击显示主界面 · 右键菜单退出">
+  <div class="hd">
+    <span class="dot" id="fdot"></span><span class="ttl">静电压</span>
+    <span class="fan" id="ffan"><i class="fd"></i><span id="ffanText">风机:待机</span></span>
+    <button class="x" id="fclose" title="关闭悬浮窗">×</button>
+  </div>
+  <div class="val"><b id="fval">--</b><span>V</span></div>
+  <div class="meta"><span>温度 <b id="ftemp">--</b></span><span>湿度 <b id="fhum">--</b></span></div>
+</div>
+<script>
+const api = window.floatApi;
+const $ = id => document.getElementById(id);
+const card = $('card');
+let drag = null;
+let lastIgnore = true;
+
+// 鼠标穿透：透明区穿透，卡片区可交互。
+// 主进程用 setIgnoreMouseEvents(true,{forward:true})，forward 模式下透明区仍会转发 mousemove，
+// 这里据此判断鼠标是否落在卡片上，动态切换穿透状态。
+function setIgnore(ignore){
+  if(ignore === lastIgnore) return;
+  lastIgnore = ignore;
+  if(api) api.setIgnore(ignore);
+}
+document.addEventListener('mousemove', e => {
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  const onCard = !!(el && el.closest('#card'));
+  setIgnore(!onCard);
+  if(drag && api){
+    const dx = e.screenX - drag.sx, dy = e.screenY - drag.sy;
+    drag.sx = e.screenX; drag.sy = e.screenY;
+    if(dx || dy){ drag.moved = true; api.dragBy(dx, dy); }
+  }
+});
+document.addEventListener('mouseleave', () => { drag = null; setIgnore(true); });
+document.addEventListener('mouseup', e => {
+  // 单击（未拖动）唤出主界面；拖动过则不触发，避免误触
+  if(drag && !drag.moved && Math.abs(e.screenX-drag.ox)+Math.abs(e.screenY-drag.oy) < 5){
+    if(api) api.openMain();
+  }
+  drag = null;
+});
+// 右键卡片弹出原生菜单：显示主界面 / 退出程序
+document.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  setIgnore(false);
+  if(api) api.showMenu();
+});
+
+// 拖拽：JS 手动实现，避免 CSS -webkit-app-region 吞掉 mousemove 导致穿透状态无法恢复
+card.addEventListener('mousedown', e => {
+  if(e.button !== 0 || e.target.closest('#fclose')) return;
+  drag = { sx:e.screenX, sy:e.screenY, ox:e.screenX, oy:e.screenY, moved:false };
+  setIgnore(false);
+  e.preventDefault();
+});
+$('fclose').onclick = () => { if(api) api.close(); };
+
+// 数据渲染：电压由底层 kV ×1000 换算为 V。
+// 等级由主进程按配置阈值判好后随帧下发（d.level），这里只读，不再各自硬编码阈值，
+// 这样改报警阈值后悬浮球配色与主界面、风机触发线始终一致。
+const LEVEL_COLORS = ['#00d9ff','#ffd23f','#ff9f40','#ff6273'];
+const LEVEL_NAMES = ['正常','一级报警','二级报警','三级报警'];
+let lastData = null;
+let alarmCfg = null;
+function gradeOf(a, cfg){
+  return a > cfg.t3 ? 3 : a > cfg.t2 ? 2 : a > cfg.t1 ? 1 : 0;
+}
+function render(d){
+  if(!d) return;
+  lastData = d;
+  const vv = Math.round((d.value || 0) * 1000);
+  const a = Math.abs(vv);
+  const valid = d.level===0||d.level===1||d.level===2||d.level===3;
+  // 缺 level 时用主进程广播的配置兜底；配置未到达显示灰色未知态，禁止冒充 0 级青色
+  const lv = valid ? d.level : (alarmCfg ? gradeOf(a, alarmCfg) : null);
+  const fv = $('fval'), dot = $('fdot');
+  fv.textContent = (vv<0?'−':'') + a;
+  if(lv === null){
+    fv.style.color = '#7fa8d4';
+    dot.className = 'dot';
+    dot.setAttribute('aria-label', '等级未知');
+    fv.setAttribute('aria-label', '静电压 ' + (vv<0?'负':'') + a + ' V，等级未知');
+  }else{
+    fv.style.color = LEVEL_COLORS[lv];
+    dot.className = 'dot ' + (lv===3?'alarm':lv===2?'warn2':lv===1?'warn':'normal');
+    dot.setAttribute('aria-label', LEVEL_NAMES[lv]);
+    fv.setAttribute('aria-label', '静电压 ' + (vv<0?'负':'') + a + ' V，' + LEVEL_NAMES[lv]);
+  }
+  $('ftemp').textContent = d.temperature!=null ? d.temperature.toFixed(1)+' ℃' : '--';
+  $('fhum').textContent  = d.humidity!=null   ? d.humidity.toFixed(1)+' %'  : '--';
+}
+if(api) api.onData(render);
+if(api && api.onAlarmConfig) api.onAlarmConfig(cfg=>{
+  alarmCfg = cfg;
+  if(lastData) render(lastData);
+});
+
+// 右上角风机状态徽标：只读展示主进程下发的联动状态，不改变穿透/拖拽/右键菜单逻辑。
+function renderFan(s){
+  if(!s) return;
+  const map = { OFF:'待机', START_PENDING:'确认中', ON:'运行', STOP_PENDING:'确认中',
+    MANUAL_ON:'强开', MANUAL_OFF:'闭锁', FAULT:'故障' };
+  const cls = (s.state==='ON'||s.state==='MANUAL_ON') ? 'on'
+    : s.state==='FAULT' ? 'fault'
+    : (s.state==='START_PENDING'||s.state==='STOP_PENDING') ? 'pending' : '';
+  const fan = $('ffan');
+  fan.className = 'fan' + (cls ? ' ' + cls : '');
+  $('ffanText').textContent = '风机:' + (map[s.state] || '--');
+  fan.title = '风机：' + (s.statusLabel || map[s.state] || '--') + (s.reason ? ' · ' + s.reason : '');
+  fan.setAttribute('aria-label', fan.title);
+}
+if(api && api.onFanState) api.onFanState(renderFan);
+</script>
+</body>
+</html>

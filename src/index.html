@@ -1,0 +1,769 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>静电传感器实时监测工具</title>
+<script src="../lib/echarts.min.js"></script>
+<style>
+  :root{
+    --bg:#061326; --panel:rgba(10,32,62,.72); --panel-line:#1d5b9e;
+    --cyan:#00d9ff; --cyan-dim:#1e86c9;
+    --ok:#26f5a5;       /* 唯一绿：已连接 / 已保存 / 风机运行 */
+    --normal:#00d9ff;   /* 电压 0 级：仪表读数 / 悬浮数字 / 状态卡"正常"文字与圆点 */
+    --amber:#ffd23f; --orange:#ff9f40; --red:#ff6273;
+    --txt:#d8ecff; --txt-dim:#7fa8d4;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--txt);font-family:"Microsoft YaHei","Segoe UI",sans-serif;
+       height:100vh;overflow:hidden;position:relative}
+  body::before{content:"";position:absolute;inset:0;pointer-events:none;
+    background:radial-gradient(ellipse at 50% 0%,rgba(0,90,180,.18),transparent 60%)}
+  .screen{display:flex;flex-direction:column;height:100vh;padding:12px 16px 14px;position:relative;z-index:1;gap:10px}
+
+  /* 顶部标题栏 */
+  .head{display:flex;align-items:center;justify-content:space-between;flex:none}
+  .head h1{font-size:20px;letter-spacing:3px;color:#eaf6ff;font-weight:700}
+  .head .sub{font-size:11px;color:var(--txt-dim);letter-spacing:1px;margin-top:2px}
+  .head .st{display:flex;align-items:center;gap:8px;font-size:12px}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--txt-dim);display:inline-block}
+  .dot.on{background:var(--ok);box-shadow:0 0 10px var(--ok)}
+  .dot.err{background:var(--red);box-shadow:0 0 10px var(--red)}
+
+  /* 连接控制栏 */
+  .conn{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--panel);
+    border:1px solid var(--panel-line);border-radius:6px;padding:8px 14px;flex:none}
+  /* P1-1/P2-9 瞬时提示 toast：顶部居中悬浮浮层不占布局，淡入淡出，可见 6s + 最近 3 条可回看 */
+  .notice{position:fixed;top:16px;left:50%;z-index:60;
+    display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+    max-width:min(680px,92%);padding:8px 14px;border:1px solid rgba(255,98,115,.55);border-radius:8px;
+    background:rgba(74,14,28,.94);color:#ffd7dd;font-size:12px;
+    box-shadow:0 10px 32px rgba(0,0,0,.5);backdrop-filter:blur(3px);
+    opacity:0;visibility:hidden;transform:translate(-50%,-10px);
+    transition:opacity .25s ease,transform .25s ease,visibility .25s}
+  .notice.show{opacity:1;visibility:visible;transform:translate(-50%,0)}
+  .notice[hidden]{display:none}
+  .notice.info{border-color:rgba(0,217,255,.55);background:rgba(4,26,48,.94);color:#cdefff}
+  .notice-ico{flex:none;width:16px;height:16px;border-radius:50%;
+    background:var(--red);color:#1a0a10;font-weight:700;font-size:11px;
+    display:inline-flex;align-items:center;justify-content:center}
+  .notice.info .notice-ico{background:var(--cyan);color:#04121f}
+  .notice-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .notice-close{flex:none;border:0;background:transparent;color:inherit;
+    cursor:pointer;font-size:15px;line-height:1;padding:3px 6px;font-family:inherit}
+  .notice-close:focus-visible{outline:2px solid var(--cyan);outline-offset:1px}
+  .conn .item{display:flex;align-items:center;gap:6px}
+  .conn label{font-size:12px;color:var(--txt-dim);white-space:nowrap}
+  .conn select,.conn input{background:rgba(8,28,56,.8);border:1px solid var(--cyan-dim);color:var(--txt);
+    border-radius:4px;padding:6px 8px;font-size:12px;font-family:inherit;outline:none;min-width:90px}
+  .conn select:focus,.conn input:focus{border-color:var(--cyan)}
+  .conn input[type=number]{width:80px}
+  .conn .csv-opt{display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
+  .conn .csv-opt input{width:15px;height:15px;min-width:15px;accent-color:var(--cyan);cursor:pointer}
+  .conn .csv-opt label{font-size:12px;color:var(--txt);cursor:pointer}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;
+    background:linear-gradient(180deg,rgba(0,217,255,.25),rgba(0,134,201,.15));
+    border:1px solid var(--cyan);border-radius:4px;color:#fff;padding:7px 15px;font-size:12.5px;
+    cursor:pointer;font-family:inherit;transition:.2s;white-space:nowrap}
+  .btn:hover{background:rgba(0,217,255,.35)}
+  .btn:disabled{opacity:.4;cursor:not-allowed}
+  .btn:focus-visible,.conn select:focus-visible,.conn input:focus-visible,
+  .dlg input:focus-visible,.dlg button:focus-visible{
+    outline:2px solid var(--cyan);outline-offset:2px
+  }
+  .btn:focus:not(:focus-visible),.conn input:focus:not(:focus-visible){outline:none}
+  .btn .ico{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.4}
+  .btn.stop{border-color:var(--red);background:rgba(255,98,115,.15)}
+  /* 开始/停止图标改用 CSS 方块绘制：随 flex 自动垂直居中，避免 ● ■ 字形基线偏移 */
+  .btn.run::before,.btn.stop::before{content:"";flex:none;width:7px;height:7px;background:currentColor}
+  .btn.run::before{border-radius:50%}
+  .btn.stop::before{border-radius:1px}
+  .btn.run.busy::before{display:none}
+  .btn.ghost{border-color:var(--cyan-dim);background:rgba(8,28,56,.6)}
+  /* 危险/幽灵按钮 hover 反馈；:not(:disabled) 保证禁用态划过不误显可点 */
+  .btn.stop:hover:not(:disabled){background:rgba(255,98,115,.28);border-color:var(--red)}
+  .btn.ghost:hover:not(:disabled){background:rgba(8,28,56,.85);border-color:var(--cyan)}
+  .conn .sep{width:1px;height:24px;background:var(--panel-line)}
+  .conn .hint{font-size:11px;color:var(--txt-dim);margin-left:auto}
+
+  /* 主区 */
+  .main{display:grid;grid-template-columns:1.1fr 1fr;gap:12px;flex:1;min-height:0}
+  .panel{background:var(--panel);border:1px solid var(--panel-line);border-radius:6px;
+    position:relative;padding:12px 14px;box-shadow:inset 0 0 24px rgba(0,110,200,.12);min-height:0;
+    display:flex;flex-direction:column}
+  .panel h2{font-size:13px;color:var(--cyan);letter-spacing:1px;margin-bottom:6px;
+    padding-left:9px;border-left:3px solid var(--cyan);display:flex;justify-content:space-between;align-items:center;flex:none}
+  .panel h2 small{font-size:11px;color:var(--txt-dim);font-weight:400}
+
+  /* 仪表盘区：弧形图居中独占。
+     收紧 viewBox 到 10 28 310 192（裁掉原 330×250 的上下留白），视觉放大约 30%。
+     仍按容器高度约束宽度：SVG 比例 310:192≈1.615，故用 161cqh 占满可用高度。 */
+  .gauge-area{display:flex;align-items:center;justify-content:center;flex:1;min-height:0;
+    overflow:hidden;container-type:size}
+  .gauge-wrap{position:relative;flex:none;aspect-ratio:310 / 192;max-height:100%;
+    width:min(100%,440px);                 /* 旧内核兜底 */
+    width:min(100%,440px,161cqh)}          /* 161cqh = 容器高度×1.615，SVG 恰好占满可用高度 */
+  .gauge-wrap svg{width:100%;height:100%;display:block}
+  .gauge-num{position:absolute;bottom:2%;left:0;right:0;text-align:center;
+    line-height:1.1;white-space:nowrap;pointer-events:none}
+  .gauge-num b{font-family:Consolas,monospace;font-size:34px;font-size:clamp(22px,12cqh,38px);
+    color:var(--normal);font-variant-numeric:tabular-nums}
+  .gauge-num span{font-size:14px;font-size:clamp(10px,4.6cqh,15px);color:var(--txt-dim)}
+
+  /* 设备状态：预警等级/温度/湿度/最新时间 2×2 网格 */
+  .status-col{display:flex;flex-direction:column;gap:10px;flex:1;min-height:0}
+  .kvlist{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;
+    gap:6px;flex:1;min-height:0}
+  .kvrow{display:flex;flex-direction:column;justify-content:center;gap:4px;padding:8px 12px;overflow:hidden;
+    background:rgba(8,28,56,.5);border-radius:5px;border-left:3px solid var(--normal)}
+  .kvrow.lv0{border-left-color:var(--normal)}
+  .kvrow.lv1{border-left-color:var(--amber)}
+  .kvrow.lv2{border-left-color:var(--orange)}
+  .kvrow.lv3{border-left-color:var(--red)}
+  .kvrow span{font-size:11px;color:var(--txt-dim)}
+  .kvrow b{font-size:18px;font-weight:700;color:var(--txt);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .kvrow b.normal{color:var(--normal)}.kvrow b.warn{color:var(--amber)}
+  .kvrow b.warn2{color:var(--orange)}.kvrow b.alarm{color:var(--red)}
+  /* P1-4 风机联动行 */
+  .fanbar{flex:none;border:1px solid var(--panel-line);border-radius:5px;
+    background:rgba(8,28,56,.5);padding:7px 10px;display:flex;flex-direction:column;gap:5px}
+  .fanbar-top{display:flex;align-items:center;gap:8px;font-size:11.5px}
+  .fanbar-label{color:var(--txt-dim);flex:none}
+  .fanbar-state{font-size:13px;color:var(--txt);flex:none}
+  .fanbar-state.on{color:var(--ok)}
+  .fanbar-state.fault{color:var(--red)}
+  .fanbar-state.pending{color:var(--amber)}
+  .fanbar-reason{color:var(--txt-dim);flex:1;min-width:0;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .fanbar-meta{display:flex;gap:14px;font-size:10.5px;color:var(--txt-dim)}
+  .fanbar-meta b{color:var(--txt);font-variant-numeric:tabular-nums}
+  .fanbar-acts{display:flex;gap:6px}
+  .fanbar-acts .btn{padding:4px 9px;font-size:11px}
+  .fanbar-acts .fanmode.active{border-color:var(--ok);color:var(--ok);
+    background:rgba(38,245,165,.10)}
+  /* 曲线区：固定 CSS 视口 1087×668 下连接栏会折成两行，曲线高度收到 164px，
+     保证上方状态面板（2×2 指标 + 风机联动）有足够高度，指标行不再压到风机栏上 */
+  .chart-panel{flex:none;height:164px}
+  .chart{width:100%;height:calc(100% - 28px)}
+
+  .foot{flex:none;text-align:center;font-size:10.5px;color:var(--txt-dim)}
+
+  /* 报警设置按钮 + 弹层 */
+  .btn.setting{border-color:var(--amber);background:rgba(255,210,63,.10);color:#ffe9a8}
+  .btn.setting:hover{background:rgba(255,210,63,.22)}
+  /* 报警设置弹层 */
+  .mask{position:fixed;inset:0;background:rgba(2,10,24,.78);display:none;align-items:center;
+    justify-content:center;z-index:50;backdrop-filter:blur(2px)}
+  .mask.show{display:flex}
+  .dlg{width:430px;max-width:92%;background:linear-gradient(160deg,rgba(12,38,72,.98),rgba(6,20,42,.98));
+    border:1px solid var(--cyan-dim);border-radius:10px;padding:20px 22px;
+    box-shadow:0 12px 48px rgba(0,0,0,.6),inset 0 0 30px rgba(0,110,200,.12)}
+  .dlg h3{font-size:15px;color:var(--cyan);letter-spacing:1px;margin-bottom:6px;
+    padding-left:9px;border-left:3px solid var(--cyan)}
+  .dlg .desc{font-size:11.5px;line-height:1.6;color:var(--txt-dim);margin-bottom:14px;padding-left:9px}
+  .dlg .row{display:flex;align-items:center;justify-content:space-between;gap:12px;
+    padding:9px 0;border-top:1px solid rgba(30,134,201,.22)}
+  .dlg .row:has(input[type=number]){column-gap:0}
+  .dlg .row .lbl{font-size:12.5px;color:var(--txt);display:flex;flex-direction:column;gap:3px}
+  .dlg .row .lbl small{font-size:10.5px;color:var(--txt-dim);font-weight:400}
+  .dlg .row input[type=number]{width:92px;background:rgba(8,28,56,.9);border:1px solid var(--cyan-dim);
+    color:var(--txt);border-radius:4px;padding:5px 8px;font-size:12.5px;font-family:inherit;outline:none;text-align:right;
+    margin-left:auto;margin-right:5px;flex:none}
+  .dlg .row input[type=number]:focus{border-color:var(--cyan)}
+  .dlg .beep{display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;font-size:12.5px}
+  .dlg .beep input{width:16px;height:16px;accent-color:var(--cyan);cursor:pointer}
+  .dlg .acts{display:flex;align-items:center;justify-content:flex-end;gap:10px;
+    margin-top:16px;padding-top:14px;border-top:1px solid rgba(30,134,201,.22)}
+  .dlg .saved{font-size:11.5px;color:var(--ok);margin-right:auto;white-space:nowrap;opacity:0;transition:opacity .2s}
+  .dlg .saved.show{opacity:1}
+  /* P2-3 弹层内联错误（role=alert，替代 alert()） */
+  .dlg-error{margin:10px 0 0;color:var(--red);font-size:11.5px;
+    padding-left:9px;border-left:2px solid var(--red)}
+  .dlg-error[hidden]{display:none}
+  @media(max-width:1000px){.main{grid-template-columns:1fr}.gauge-wrap{flex-basis:45%}}
+</style>
+</head>
+<body>
+<!-- 现场参考软件（MEMS静电传感器数据采集程序）内嵌报警音，提取自其 qrc:/audio 资源 -->
+<!-- 波形实测确认的声数映射（文件名与声数相反，勿凭文件名直觉改回）：
+     didi.mp3=1声(黄) / dididi.mp3=2声(橙) / di.mp3=3声(红) -->
+<audio id="audioLv1" preload="auto" src="audio/didi.mp3"></audio>
+<audio id="audioLv2" preload="auto" src="audio/dididi.mp3"></audio>
+<audio id="audioLv3" preload="auto" src="audio/di.mp3"></audio>
+<div class="screen">
+
+  <div class="head">
+    <div><h1>静电传感器实时监测工具</h1><div class="sub">中科飞龙（广州）智感科技有限公司 · 2.0</div></div>
+    <div class="st"><span class="dot" id="stDot"></span><span id="stText">未连接</span><span id="csvInfo" style="color:var(--ok);font-size:11px"></span><span id="clock"></span></div>
+  </div>
+
+  <div class="conn">
+    <div class="item"><label>串口</label>
+      <select id="port"><option value="">-- 选择串口 --</option></select>
+      <button class="btn ghost" id="refresh" style="padding:6px 10px">刷新</button>
+    </div>
+    <div class="sep"></div>
+    <div class="item"><label>波特率</label>
+      <select id="baud"><option>115200</option><option>9600</option><option>19200</option><option>38400</option></select>
+    </div>
+    <div class="item"><label>从站地址</label><input type="number" id="slave" value="1" min="1" max="15"></div>
+    <div class="item"><label>轮询(ms)</label><input type="number" id="interval" value="1000" min="200" step="100"></div>
+    <div class="sep"></div>
+    <div class="csv-opt"><input type="checkbox" id="saveCsv"><label for="saveCsv">保存到 CSV</label></div>
+    <button class="btn run" id="start">开始采集</button>
+    <button class="btn stop" id="stop" disabled>停止</button>
+    <button class="btn ghost" id="mock">模拟模式</button>
+    <button class="btn ghost" id="floatBtn">悬浮球</button>
+    <button class="btn setting" id="alarmBtn">⚙︎ 报警设置</button>
+    <span class="hint">无设备时可用模拟模式回放真实数据预览界面</span>
+  </div>
+
+  <!-- P1-1/P2-9 瞬时错误提示条：可见 6s + 最近 3 条可回看 -->
+  <div class="notice" id="notice" role="status" aria-live="polite" hidden>
+    <span class="notice-ico" aria-hidden="true">!</span>
+    <span class="notice-text" id="noticeText"></span>
+    <button class="notice-close" id="noticeClose" type="button" aria-label="关闭提示">×</button>
+  </div>
+
+  <div class="main">
+    <div class="panel">
+      <h2>当前电压值 <small>静电压实时监测</small></h2>
+      <div class="gauge-area">
+        <div class="gauge-wrap">
+          <svg viewBox="10 28 310 192" id="gaugeSvg">
+            <!-- 量程 ±3000V：连续自然渐变，红→橙→黄→蓝→黄→橙→红；分界点由报警阈值动态生成（见 updateArcGradient） -->
+            <defs>
+              <linearGradient id="arcGrad" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%"     stop-color="#ff6273"/>
+                <stop offset="14.65%" stop-color="#ff9f40"/>
+                <stop offset="25%"    stop-color="#ffd23f"/>
+                <stop offset="37.06%" stop-color="#00d9ff"/>
+                <stop offset="62.94%" stop-color="#00d9ff"/>
+                <stop offset="75%"    stop-color="#ffd23f"/>
+                <stop offset="85.35%" stop-color="#ff9f40"/>
+                <stop offset="100%"   stop-color="#ff6273"/>
+              </linearGradient>
+            </defs>
+            <path d="M 35 185 A 130 130 0 0 1 295 185" fill="none" stroke="#123a5e" stroke-width="19" stroke-linecap="round"/>
+            <path d="M 35 185 A 130 130 0 0 1 295 185" fill="none" stroke="url(#arcGrad)" stroke-width="14" stroke-linecap="round"/>
+            <g id="needle"><line x1="165" y1="185" x2="165" y2="65" stroke="#00d9ff" stroke-width="3.5" stroke-linecap="round"/>
+              <circle cx="165" cy="185" r="7" fill="#00d9ff"/></g>
+            <text x="24" y="207" fill="#7fa8d4" font-size="12">−3000</text>
+            <text x="158" y="42" fill="#7fa8d4" font-size="12">0</text>
+            <text x="276" y="207" fill="#7fa8d4" font-size="12">+3000</text>
+          </svg>
+          <div class="gauge-num"><b id="gval">--</b> <span>V</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel status-col">
+      <h2>设备状态 <small id="connInfo">未连接</small></h2>
+      <div class="kvlist" id="kvList">
+        <div class="kvrow lv0" id="levelRow"><span>静电预警级别</span><b class="normal" id="mLevel">--</b></div>
+        <div class="kvrow"><span>温度</span><b id="temp">-- ℃</b></div>
+        <div class="kvrow"><span>湿度</span><b id="hum">-- %</b></div>
+        <div class="kvrow"><span>最新时间</span><b id="lastTime">--</b></div>
+      </div>
+      <!-- P1-4 风机联动：状态 + 原因 + 启动/停止线 + 模式 + 手动切换 -->
+      <div class="fanbar" id="fanBar">
+        <div class="fanbar-top">
+          <span class="fanbar-label">风机联动</span>
+          <b class="fanbar-state" id="fanState" aria-live="polite">待机</b>
+          <span class="fanbar-reason" id="fanReason">等待数据</span>
+        </div>
+        <div class="fanbar-meta">
+          <span>启动线 <b id="fanStartV">1500</b> V</span>
+          <span>停止线 <b id="fanStopV">1200</b> V</span>
+          <span>模式 <b id="fanMode">自动</b></span>
+        </div>
+        <div class="fanbar-acts">
+          <button class="btn ghost fanmode" id="fanAuto"  type="button">自动</button>
+          <button class="btn ghost fanmode" id="fanOn"    type="button">强开</button>
+          <button class="btn ghost fanmode" id="fanOff"   type="button">强关</button>
+          <button class="btn ghost" id="fanTestOn"  type="button">点动开</button>
+          <button class="btn ghost" id="fanTestOff" type="button">点动关</button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="panel chart-panel">
+    <h2>实时静电趋势 <small>最近 60 秒 · V</small></h2>
+    <div class="chart" id="chart"></div>
+  </div>
+
+  <div class="foot">协议：RS485 / Modbus-RTU / 115200 8-n-1 · 寄存器 1004 静电压</div>
+
+  <!-- 报警设置弹层：阈值由主进程持有，改后同步影响判级与风机启动线 -->
+  <div class="mask" id="alarmMask" role="dialog" aria-modal="true"
+       aria-labelledby="dlgTitle" aria-describedby="dlgDesc" aria-hidden="true">
+    <div class="dlg" id="alarmDlg">
+      <h3 id="dlgTitle">报警设置</h3>
+      <div class="desc" id="dlgDesc">按静电压绝对值判级。报警时可启用蜂鸣提示，等级上升响对应提示音：黄色一声、橙色两声、红色三连声；红色阈值同时作为风机启动线。可点「试听」确认声音正常。</div>
+      <div class="row">
+        <span class="lbl">报警蜂鸣<small>等级上升响对应音：黄一声/橙两声/红三连声</small></span>
+        <label class="beep"><input type="checkbox" id="cfgBeep"> 启用</label>
+      </div>
+      <div class="row">
+        <span class="lbl">一级阈值（黄）<small>|V| 超过此值进入黄色预警</small></span>
+        <input type="number" id="cfgT1" min="1" max="3000" step="10" value="500"> V
+      </div>
+      <div class="row">
+        <span class="lbl">二级阈值（橙）<small>|V| 超过此值进入橙色预警</small></span>
+        <input type="number" id="cfgT2" min="2" max="3000" step="10" value="1000"> V
+      </div>
+      <div class="row">
+        <span class="lbl">三级阈值（红）<small>|V| 超过此值进入红色报警并蜂鸣、启动风机</small></span>
+        <input type="number" id="cfgT3" min="3" max="3000" step="10" value="1500"> V
+      </div>
+      <!-- P2-3 内联错误；P2-8 校验信息也走这里 -->
+      <p class="dlg-error" id="cfgError" role="alert" hidden></p>
+      <div class="acts">
+        <span class="saved" id="cfgSaved">✓ 已保存</span>
+        <button class="btn ghost" id="cfgTest" type="button"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6h2.2L9 3.2v9.6L5.2 10H3z"/><path d="M11.4 6.3a2.7 2.7 0 0 1 0 3.4"/></svg>试听</button>
+        <button class="btn ghost" id="cfgReset" type="button">重置</button>
+        <button class="btn ghost" id="cfgCancel" type="button">关闭</button>
+        <button class="btn" id="cfgSave" type="button">保存设置</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let chart = null, seriesData = [];
+let alarmCfg = null;   // V-7：由主进程广播，供阈值线与兜底判级使用
+// 等级名称/颜色表；阈值判定只在主进程 esd-rules.js 一处，这里不再定义阈值。
+const LEVEL_NAMES = ['正常','一级报警','二级报警','三级报警'];
+const LEVEL_COLORS = ['#00d9ff','#ffd23f','#ff9f40','#ff6273'];
+
+// 弧形色带按主进程下发的报警阈值动态生成（这里只做渲染，不参与判级）。
+// 半圆弧从 -3000V 到 +3000V，电压 V 对应圆心角 θ=(V/3000)*90°；
+// SVG 用水平线性渐变着色，弧上该点的水平位置换算成 offset=(1+sinθ)/2。
+const ARC_MAX_V = 3000;
+function arcOffset(v) {
+  const t = Math.max(-1, Math.min(1, v / ARC_MAX_V));
+  return (1 + Math.sin(t * Math.PI / 2)) / 2 * 100;
+}
+function updateArcGradient(cfg) {
+  const g = $('arcGrad');
+  if (!g || !cfg || !(cfg.t3 > cfg.t2 && cfg.t2 > cfg.t1 && cfg.t1 > 0)) return;
+  const colors = ['#00d9ff', '#ffd23f', '#ff9f40', '#ff6273'];
+  const colorAt = a => a > cfg.t3 ? colors[3] : a > cfg.t2 ? colors[2] : a > cfg.t1 ? colors[1] : colors[0];
+  const pts = [-ARC_MAX_V, -cfg.t3, -cfg.t2, -cfg.t1, cfg.t1, cfg.t2, cfg.t3, ARC_MAX_V];
+  const stops = [];
+  pts.forEach(v => {
+    const p = Math.max(0, Math.min(100, arcOffset(v)));
+    const color = colorAt(Math.abs(v));
+    const last = stops[stops.length - 1];
+    if (last && Math.abs(last.p - p) < 0.01) return; // 阈值超出量程被 clamp 到端点，保留端点真实颜色
+    stops.push({ p: p, color: color });
+  });
+  const NS = 'http://www.w3.org/2000/svg';
+  while (g.firstChild) g.removeChild(g.firstChild);
+  stops.forEach(s => {
+    const el = document.createElementNS(NS, 'stop');
+    el.setAttribute('offset', s.p.toFixed(2) + '%');
+    el.setAttribute('stop-color', s.color);
+    g.appendChild(el);
+  });
+}
+
+// ---------- 报警音播放 ----------
+// 分级提示音（声数经波形实测确认，文件名与声数相反，不可凭文件名直觉判断）：
+// 黄=1声 didi.mp3 / 橙=2声 dididi.mp3 / 红=3声 di.mp3，均提取自现场参考软件内嵌 qrc:/audio 资源。
+// 注意：蜂鸣的"等级上升边沿判断"在主进程（判级真源在那），这里只负责收到指令后按等级发声。
+let audioCtx = null;
+function synthBeep(lv) {
+  const n = Math.min(3, Math.max(1, lv || 3));
+  try {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const t0 = audioCtx.currentTime;
+    [0, 0.17, 0.34].slice(0, n).forEach((offset, i) => {
+      const t = t0 + offset;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(i === n - 1 && n === 3 ? 1175 : 880, t);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(0.28, t + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(t); osc.stop(t + 0.16);
+    });
+  } catch (e) {}
+}
+function playAlarm(lv) {
+  const a = $('audioLv' + (lv === 1 || lv === 2 || lv === 3 ? lv : 3));
+  if (a) {
+    try {
+      a.pause(); a.currentTime = 0;
+      const p = a.play();
+      if (p && typeof p.catch === 'function') p.catch(()=>{
+        try { a.pause(); a.currentTime = 0;
+          const p2 = a.play();
+          if (p2 && typeof p2.catch === 'function') p2.catch(()=>synthBeep(lv));
+        } catch (e) { synthBeep(lv); }
+      });
+      return;
+    } catch (e) {}
+  }
+  synthBeep(lv);
+}
+// 用户手势时预热音频权限，避免自动播放被拦
+function unlockAudio() {
+  const a = $('audioLv3');   // 静音预热一次即可解锁自动播放
+  if (a) {
+    try {
+      const vol = a.volume; a.volume = 0;
+      const p = a.play();
+      if (p && typeof p.then === 'function') {
+        p.then(()=>{ a.pause(); a.currentTime = 0; a.volume = vol; })
+         .catch(()=>{ a.volume = vol; });
+      } else { a.pause(); a.currentTime = 0; a.volume = vol; }
+    } catch (e) {}
+  }
+}
+
+
+// ECharts
+function initChart(){
+  chart = echarts.init($('chart'), null, {renderer:'canvas'});
+  chart.setOption({
+    backgroundColor:'transparent', animation:false,
+    grid:{left:46,right:16,top:28,bottom:24},
+    tooltip:{trigger:'axis',confine:true,
+      axisPointer:{type:'line',lineStyle:{color:'rgba(0,217,255,.35)',type:'dashed'}},
+      backgroundColor:'rgba(6,20,42,.94)',borderColor:'#1d5b9e',borderWidth:1,
+      textStyle:{color:'#d8ecff',fontSize:11},
+      formatter:p=>{const it=p[0];if(!it)return '';return it.name+'<br/>静电压 '+it.value+' V';}},
+    xAxis:{type:'category',data:[],axisLine:{lineStyle:{color:'#1d5b9e'}},
+      axisLabel:{color:'#7fa8d4',fontSize:10},splitLine:{show:false}},
+    yAxis:{type:'value',scale:true,name:'V',nameTextStyle:{color:'#7fa8d4',fontSize:10},nameGap:10,
+      axisLine:{lineStyle:{color:'#1d5b9e'}},
+      splitLine:{lineStyle:{color:'rgba(30,134,201,.18)'}},axisLabel:{color:'#7fa8d4',fontSize:10}},
+    series:[{type:'line',data:[],showSymbol:false,smooth:true,smoothMonotone:'x',
+      lineStyle:{color:'#00d9ff',width:2},areaStyle:{color:'rgba(0,217,255,.12)'}}]
+  });
+}
+initChart();
+
+window.addEventListener('resize',()=>chart&&chart.resize());
+
+// 渲染一帧数据
+function renderData(d){
+  const v = d.value;
+  // 指针角度：量程±3，−3→−90°, +3→+90°
+  const ang = Math.max(-90,Math.min(90, v/3*90));
+  $('needle').setAttribute('transform',`rotate(${ang},165,185)`);
+  const vVolt = Math.round(v*1000);  // 静电压 kV → V 换算展示
+  const aVolt = Math.abs(vVolt);
+  // 等级由主进程按 esd-rules 算好后下发（msg.data.level），界面只读，不再各自判级。
+  // 兜底：仅当收到未下发 level 的旧消息时才用旧逻辑，正常运行时不会走到。
+  const lv = (d.level===0||d.level===1||d.level===2||d.level===3)
+    ? d.level
+    : (alarmCfg ? (aVolt>alarmCfg.t3?3:aVolt>alarmCfg.t2?2:aVolt>alarmCfg.t1?1:0) : 0);
+  const color = LEVEL_COLORS[lv];
+  const needleLine = $('needle').querySelector('line');
+  const needleHub  = $('needle').querySelector('circle');
+  needleLine.setAttribute('stroke', color);
+  needleHub.setAttribute('fill', color);
+  $('gval').textContent = (vVolt<0?'−':'')+aVolt;
+  $('gval').style.color = color;
+  $('mLevel').textContent = LEVEL_NAMES[lv];
+  $('mLevel').className = lv===3?'alarm':lv===2?'warn2':lv===1?'warn':'normal';
+  $('levelRow').className = 'kvrow lv' + lv;
+  $('temp').textContent = d.temperature!=null?d.temperature.toFixed(1)+' ℃':'-- ℃';
+  $('hum').textContent = d.humidity!=null?d.humidity.toFixed(1)+' %':'-- %';
+  $('lastTime').textContent = (d.date||'').slice(11)||d.date||'--';
+
+  // 曲线
+  const t=(d.date||'').slice(11,19)||new Date().toLocaleTimeString('zh-CN',{hour12:false});
+  seriesData.push([t, Math.round(v*1000)]);   // 静电压 kV → V 换算后绘图
+  if(seriesData.length>60) seriesData.shift();
+  chart.setOption({xAxis:{data:seriesData.map(x=>x[0])},series:[{data:seriesData.map(x=>x[1])}]});
+}
+
+// ===== P1-1 / P2-10 统一连接状态机（替代 setStatus）=====
+// connState 是按钮 disabled 的唯一来源；瞬时错误只入提示条，绝不调用本函数。
+let connState = 'idle';   // 'idle' | 'connecting' | 'online'
+let curPort = '';         // 最近一次 start 的端口，用于 "已连接 · COMx"
+function setConnState(next){
+  connState = next;
+  const online = next === 'online';
+  const busy   = next === 'connecting';
+  $('start').disabled = online || busy;
+  $('stop').disabled  = !online && !busy;   // connecting 时 stop 可用（可取消）
+  $('start').textContent = busy ? '连接中…' : '开始采集';
+  $('start').classList.toggle('busy', busy);
+  const dot = $('stDot');
+  if(online){
+    dot.className = 'dot on';                          // --ok
+    $('stText').textContent = $('connInfo').textContent = '已连接' + (curPort ? ' · ' + curPort : '');
+  } else if(busy){
+    dot.className = 'dot';
+    $('stText').textContent = $('connInfo').textContent = '连接中…';
+  } else {
+    dot.className = 'dot';
+    $('stText').textContent = $('connInfo').textContent = '未连接';
+  }
+}
+
+// ===== P1-1 / P2-9 提示条管理 =====
+let noticeTimer = null, noticeExpireAt = 0;
+function showNotice(msg, opts){
+  const o = opts || {}, kind = o.kind === 'info' ? 'info' : 'error';
+  const box = $('notice');
+  box.hidden = false;
+  box.className = 'notice show ' + (kind === 'info' ? 'info' : '');
+  $('noticeText').textContent = msg;
+  clearTimeout(noticeTimer);
+  if(o.sticky){ noticeExpireAt = 0; }
+  else { noticeExpireAt = Date.now() + 6000; noticeTimer = setTimeout(hideNotice, 6000); }
+}
+function hideNotice(){
+  clearTimeout(noticeTimer);
+  $('notice').classList.remove('show');   // 淡出；transition 结束 visibility:hidden，不再拦截鼠标
+}
+function pushError(msg){
+  const text = String(msg || '未知错误').trim();
+  if(!text) return;
+  showNotice(text);                                   // 错误：红条，6s
+}
+$('noticeClose').onclick = () => hideNotice();
+function cleanCsvName(p){ return String(p||'').split(/[\\/]/).pop().replace(/\.csv$/i,''); }
+
+// 时钟
+setInterval(()=>{$('clock').textContent=new Date().toLocaleString('zh-CN',{hour12:false});},1000);
+
+// ---------- 与 Electron 主进程通信 ----------
+const api = window.esdApi;
+if(api){
+  api.onPorts(ports=>{
+    const sel=$('port'); const cur=sel.value;
+    sel.innerHTML='<option value="">-- 选择串口 --</option>'+ports.map(p=>
+      `<option value="${p.path}">${p.path}${p.manufacturer?' · '+p.manufacturer:''}</option>`).join('');
+    sel.value=cur;
+  });
+  api.onMessage(msg=>{
+    if(msg.type==='ports'){ /* 兼容 */ }
+    if(msg.type==='status'){
+      if(msg.connected){
+        curPort = msg.port || curPort;
+        setConnState('online');
+        seriesData = [];
+      } else {
+        curPort = '';
+        setConnState('idle');
+      }
+    }
+    if(msg.type==='data'){
+      renderData(msg.data);                  // ★ 方案 B：只渲染，不改按钮/连接态
+    }
+    if(msg.type==='csv'){ $('stText').title='CSV 已保存至：'+msg.file; $('csvInfo').textContent='CSV: '+msg.file.split(/[\\/]/).pop(); }
+    if(msg.type==='csv-done'){
+      const name = cleanCsvName(msg.file);
+      $('csvInfo').textContent = '已保存 ' + msg.count + ' 条 · ' + name;
+      $('csvInfo').title = 'CSV 完整路径：' + msg.file;
+      $('stText').title = 'CSV 已保存至：' + msg.file;
+    }
+    if(msg.type==='error'){
+      pushError(msg.msg);                    // ★ 方案 B：瞬时错误只入提示条，绝不改按钮/连接态
+      // 启动失败由 worker exit 的 status:false 收口，不再判断 connecting
+      $('stText').title=msg.msg;
+      // R3：弹层开着时错误内联显示（提示条会被 .mask z-index:50 盖住）
+      if($('alarmMask').classList.contains('show') && typeof showDialogError === 'function'){
+        showDialogError(msg.msg);
+      }
+    }
+  });
+  $('refresh').onclick=()=>api.listPorts();
+  // P2-1：运行中切换勾选不立即新建文件（选"下次生效"），给青色 info 提示
+  $('saveCsv').addEventListener('change', ()=>{
+    if(connState==='online' || connState==='connecting'){
+      showNotice('CSV 勾选将在下次开始采集时生效', {kind:'info'});
+    }
+  });
+  $('start').onclick=()=>{
+    const port=$('port').value;
+    if(!port){ showNotice('请先选择串口', {kind:'info'}); return; }
+    unlockAudio();
+    curPort = port;
+    if(!$('saveCsv').checked) $('csvInfo').textContent='';
+    setConnState('connecting');                                   // ★ P2-10 立即反馈
+    api.start({port, baud:+$('baud').value, slave:+$('slave').value,
+      interval:+$('interval').value, saveCsv:$('saveCsv').checked});
+  };
+  $('stop').onclick=()=>{
+    setConnState('idle');                                         // ★ 乐观回退按钮
+    api.stop();
+  };
+  $('mock').onclick=()=>{
+    unlockAudio();
+    if(!$('saveCsv').checked) $('csvInfo').textContent='';
+    setConnState('connecting');
+    api.start({mock:true, saveCsv:$('saveCsv').checked});
+  };
+  $('floatBtn').onclick=()=>api.toggleFloat();
+
+  // ===== P2-3 弹层焦点管理（基于 .mask.show / .dlg / .dlg input）=====
+  const FOCUSABLE = '.dlg input:not(:disabled), .dlg button:not(:disabled), .dlg [tabindex]:not([tabindex="-1"])';
+  let lastFocused = null;
+  function openDialog(){
+    lastFocused = document.activeElement;
+    clearDialogError();
+    $('alarmMask').classList.add('show');
+    $('alarmMask').setAttribute('aria-hidden','false');
+    requestAnimationFrame(()=>{
+      const first = $('alarmMask').querySelector('.dlg input:not(:disabled)');
+      if(first) first.focus();
+    });
+    document.addEventListener('keydown', onDialogKey, true);
+  }
+  function closeDialog(){
+    $('alarmMask').classList.remove('show');
+    $('alarmMask').setAttribute('aria-hidden','true');
+    document.removeEventListener('keydown', onDialogKey, true);
+    if(lastFocused && lastFocused.focus) lastFocused.focus();
+  }
+  function onDialogKey(e){
+    const mask = $('alarmMask');
+    if(!mask.classList.contains('show')) return;
+    if(e.key === 'Escape'){ e.preventDefault(); closeDialog(); return; }
+    if(e.key !== 'Tab') return;
+    const nodes = Array.from(mask.querySelectorAll(FOCUSABLE))
+                       .filter(el => el.offsetParent !== null);
+    if(!nodes.length) return;
+    const first = nodes[0], last = nodes[nodes.length - 1];
+    if(e.shiftKey && document.activeElement === first){ e.preventDefault(); last.focus(); }
+    else if(!e.shiftKey && document.activeElement === last){ e.preventDefault(); first.focus(); }
+    else if(!mask.contains(document.activeElement)){ e.preventDefault(); first.focus(); }
+  }
+  function showDialogError(msg){
+    const el = $('cfgError');
+    if(!el) return;
+    el.textContent = msg; el.hidden = false;
+    const first = $('alarmMask').querySelector('.dlg input[type=number]');
+    if(first) first.focus();
+  }
+  function clearDialogError(){
+    const el = $('cfgError');
+    if(el){ el.textContent = ''; el.hidden = true; }
+  }
+  $('alarmBtn').onclick   = () => { unlockAudio(); api.getAlarmConfig(); openDialog(); };
+  $('cfgCancel').onclick  = () => closeDialog();
+  $('alarmMask').onclick  = e => { if(e.target === $('alarmMask')) closeDialog(); };
+  $('cfgTest').onclick=()=>{ playAlarm(3); };   // 试听红色三连音；点击本身即手势，无需 unlock
+  $('cfgSave').onclick=()=>{
+    const t1=+$('cfgT1').value, t2=+$('cfgT2').value, t3=+$('cfgT3').value;
+    if(!(t1>0 && t2>t1 && t3>t2)){
+      showDialogError('阈值需满足：一级 < 二级 < 三级，且均为正数'); return;
+    }
+    if(t3>3000){ showDialogError('三级阈值不能超过量程 3000 V'); return; }   // P2-8
+    api.setAlarmConfig({ beep:$('cfgBeep').checked, t1, t2, t3 });
+    clearDialogError();
+    $('cfgSaved').classList.add('show');
+    setTimeout(()=>$('cfgSaved').classList.remove('show'), 1800);
+  };
+  // 重置：恢复出厂默认（蜂鸣开 / 黄500 橙1000 红1500），立即写盘并广播到两个窗口
+  $('cfgReset').onclick=()=>{
+    clearDialogError();
+    const def = { beep:true, t1:500, t2:1000, t3:1500 };
+    $('cfgBeep').checked = def.beep;
+    $('cfgT1').value = def.t1;
+    $('cfgT2').value = def.t2;
+    $('cfgT3').value = def.t3;
+    api.setAlarmConfig(def);
+    const tip = $('cfgSaved');
+    tip.textContent = '✓ 已重置';
+    tip.classList.add('show');
+    setTimeout(()=>{ tip.classList.remove('show'); tip.textContent='✓ 已保存'; }, 1800);
+  };
+  api.onAlarmConfig(cfg=>{
+    if(!cfg) return;
+    $('cfgBeep').checked = !!cfg.beep;
+    $('cfgT1').value = cfg.t1;
+    $('cfgT2').value = cfg.t2;
+    $('cfgT3').value = cfg.t3;
+    alarmCfg = cfg;
+    updateArcGradient(cfg);   // 色带分界跟随报警阈值
+  });
+  api.onBeep(info=>playAlarm(info && info.level));   // 主进程判级后推送的蜂鸣指令，带等级
+
+  // ===== P1-4 / P2-5 风机状态渲染（只读主进程 getState() 快照）=====
+  const MODE_LABEL = { auto:'自动', 'manual-on':'强开', 'manual-off':'强关' };
+  const FAULT_GUIDE = {
+    DATA_TIMEOUT:'数据源超时：检查串口后重新开始采集',
+    COMMAND_FAILED:'风机执行失败：检查执行器，或点「强关」复位',
+    MAX_RUN_TIMEOUT:'运行超时已安全停机：确认后可重新采集'
+  };
+  let lastFanState = null, fanStateAt = 0;
+  function fanLabel(s){
+    if(s.state==='START_PENDING') return '启动确认中';   // P2-5：区分启动/停止
+    if(s.state==='STOP_PENDING')  return '停止确认中';
+    return s.statusLabel || s.state;                     // 其余复用主进程 statusLabel()
+  }
+  function renderFan(s){
+    if(!s) return;
+    lastFanState = s; fanStateAt = Date.now();
+    const el = $('fanState');
+    el.textContent = fanLabel(s);
+    el.className = 'fanbar-state'
+      + (s.state==='ON'||s.state==='MANUAL_ON' ? ' on'
+         : s.state==='FAULT' ? ' fault'
+         : (s.state==='START_PENDING'||s.state==='STOP_PENDING') ? ' pending' : '');
+    el.setAttribute('aria-label', '风机：' + fanLabel(s) + (s.reason ? '，' + s.reason : ''));
+    const rr = $('fanReason');
+    let reason = s.reason || '';
+    if(s.state==='FAULT'){
+      const guide = FAULT_GUIDE[(s.alarm && s.alarm.type)] || '请切「强关」复位后重连';
+      reason = reason + ' · ' + guide;                   // P2-5：FAULT 原因 + 恢复指引
+    }
+    rr.textContent = reason; rr.title = reason;
+    $('fanStartV').textContent = s.startV;
+    $('fanStopV').textContent  = s.stopV;
+    $('fanMode').textContent   = MODE_LABEL[s.mode] || s.mode;
+    $('fanAuto').classList.toggle('active', s.mode==='auto');
+    $('fanOn').classList.toggle('active',   s.mode==='manual-on');
+    $('fanOff').classList.toggle('active',  s.mode==='manual-off');
+    tickFanPending();                                    // 立即刷新一次进度
+  }
+  // P2-5：PENDING 期间按本地时钟推进百分比（主进程仅在状态/原因变化时广播）
+  function tickFanPending(){
+    const s = lastFanState; if(!s) return;
+    if(s.state!=='START_PENDING' && s.state!=='STOP_PENDING') return;
+    const need = s.state==='START_PENDING' ? s.tOnMs : s.tOffMs;
+    if(!(need > 0)) return;
+    const done = Math.min(need, (s.pendingMs||0) + (Date.now()-fanStateAt));
+    const pct  = Math.min(100, Math.round(done/need*100));
+    $('fanReason').textContent =
+      '确认中 ' + pct + '%（' + (done/1000).toFixed(1) + '/' + (need/1000).toFixed(1) + 's）· ' + (s.reason||'');
+  }
+  setInterval(tickFanPending, 500);
+  api.onFanState(renderFan);                             // 订阅广播
+  api.fanGetState().then(renderFan);                     // 初始拉取快照
+
+  // 手动按钮 → API 映射（命令级广播由主进程 fan-set-mode/fan-test 完成，无需前端手动刷新）
+  $('fanAuto').onclick     = () => api.fanSetMode('auto');
+  $('fanOn').onclick       = () => api.fanSetMode('manual-on');
+  $('fanOff').onclick      = () => api.fanSetMode('manual-off');
+  $('fanTestOn').onclick   = () => api.fanTest('on');
+  $('fanTestOff').onclick  = () => api.fanTest('off');
+
+  api.listPorts();
+}else{
+  // 浏览器直接打开时的提示
+  $('stDot').className='dot';
+  $('stText').textContent=$('connInfo').textContent='未在桌面应用中运行';
+  showNotice('请在 Electron 中运行', {kind:'info', sticky:true});
+  $('stText').title='此页面需在 Electron 桌面应用中运行，才能访问串口';
+}
+</script>
+</body>
+</html>

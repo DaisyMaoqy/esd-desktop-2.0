@@ -1,0 +1,7 @@
+node_modules/
+dist/
+build.log
+ESD-CSV/
+ESD-CONFIG/
+ESD-FanLog/
+alarm-config.json
