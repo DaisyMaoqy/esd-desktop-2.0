@@ -260,6 +260,7 @@ function createWindow() {
     }
   });
   win.setContentSize(dipW, dipH);
+  win.removeMenu();   // 隐藏 Windows 默认菜单栏（File/Edit/View…），界面不需要
   win.webContents.setZoomFactor(zoom);
   win.loadFile(path.join(__dirname, 'src', 'index.html'));
   // 某些 Electron 版本在 loadFile 时会重置 zoom，加载完成后再确保一次
