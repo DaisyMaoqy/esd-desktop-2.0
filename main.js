@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const { app, BrowserWindow, ipcMain, screen, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, Menu, Tray } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -19,6 +19,7 @@ let worker = null;
 let floatWin = null;   // 悬浮监测球窗口
 // 正在走真正的退出流程：此时主窗口 close 不再被拦截（区别“关闭窗口只是隐藏”）。
 let quitting = false;
+let tray = null;       // 系统托盘：主窗口隐藏后仍能看到程序在运行并退出
 // P1-3：主动停止/退出时置位，标记随后到达的 worker exit 是“预期内”的。
 // 预期退出不得当作数据源中断，否则会重启 5s 超时定时器，在 shutdownDone 后误报 DATA_TIMEOUT/FAULT。
 let expectedExit = false;
@@ -302,9 +303,27 @@ function quitApp() {
   stopWorker();
   closeCsv();
   stopFanSafely();
+  if (tray) { tray.destroy(); tray = null; }
   if (floatWin && !floatWin.isDestroyed()) floatWin.close();
   if (win && !win.isDestroyed()) win.close();
   app.quit();
+}
+
+// 系统托盘：主窗口点 × 只隐藏，进程与悬浮球继续在后台监测；
+// 托盘提供常驻入口和“退出程序”，避免用户找不到进程而反复双击 exe 叠出多套实例。
+function createTray() {
+  if (tray) return;
+  app.getFileIcon(process.execPath, { size: 'small' }).then(icon => {
+    if (quitting) return;
+    tray = new Tray(icon);
+    tray.setToolTip('静电传感器实时监测工具 2.0');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '显示主界面', click: showMainWindow },
+      { type: 'separator' },
+      { label: '退出程序', click: quitApp }
+    ]));
+    tray.on('click', showMainWindow);
+  }).catch(() => { /* 取图标失败不影响主流程 */ });
 }
 
 // ---------- 悬浮监测球窗口 ----------
@@ -351,7 +370,11 @@ function createFloatWin() {
   });
   // 默认整窗鼠标穿透并转发 mousemove，由渲染进程按卡片区域动态切换
   floatWin.setIgnoreMouseEvents(true, { forward: true });
-  floatWin.on('closed', () => { floatWin = null; });
+  floatWin.on('closed', () => {
+    floatWin = null;
+    // 主窗口已点 × 隐藏（或已销毁）时，再关闭悬浮球就再无可见界面，直接退出程序。
+    if (!quitting && (!win || win.isDestroyed() || !win.isVisible())) quitApp();
+  });
 }
 
 // 悬浮窗显示/隐藏切换（默认不显示，由主界面按钮开启）
@@ -500,9 +523,11 @@ ipcMain.on('alarm-set-config', (e, cfg) => {
 // ---------- 悬浮窗 IPC ----------
 ipcMain.on('toggle-float', toggleFloatWin);
 ipcMain.on('float-close', () => {
+  if (quitting) return;
+  // 主窗口已点 × 隐藏（或已销毁）时，关掉悬浮球就再无可见界面，直接退出程序；
+  // 主窗口仍可见时只收起悬浮球，不打断监测。
+  if (!win || win.isDestroyed() || !win.isVisible()) { quitApp(); return; }
   if (floatWin && !floatWin.isDestroyed()) floatWin.hide();
-  // 收起悬浮球时若主窗口也是隐藏的，唤回主界面，避免“无界面但进程仍在”
-  if (win && !win.isDestroyed() && !win.isVisible()) { win.show(); win.focus(); }
 });
 // 透明区穿透：ignore=true 并 forward，渲染进程仍能收到 mousemove 以判断何时恢复交互
 ipcMain.on('float-ignore', (e, ignore) => {
@@ -564,17 +589,28 @@ function onDisplayMetricsChanged(){
   }
 }
 
-app.whenReady().then(() => {
-  // screen 模块只能在 app ready 之后访问；悬浮球 DPI 参数与显示器变化监听都在这里初始化。
-  recomputeFloatMetrics();
-  screen.on('display-metrics-changed', onDisplayMetricsChanged);
-  createWindow();
-  createFloatWin();   // 应用启动时显示悬浮监测球
-  app.on('activate', () => {
-    showMainWindow();
-    if (!floatWin || floatWin.isDestroyed()) createFloatWin(); else floatWin.show();
+// 单实例锁：重复双击 exe 只唤出已有窗口，避免多套主进程/渲染进程/采集子进程叠加拖垮内存。
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => showMainWindow());
+}
+
+if (gotLock) {
+  app.whenReady().then(() => {
+    // screen 模块只能在 app ready 之后访问；悬浮球 DPI 参数与显示器变化监听都在这里初始化。
+    recomputeFloatMetrics();
+    screen.on('display-metrics-changed', onDisplayMetricsChanged);
+    createWindow();
+    createFloatWin();   // 应用启动时显示悬浮监测球
+    createTray();       // 托盘常驻入口：显示主界面 / 退出程序
+    app.on('activate', () => {
+      showMainWindow();
+      if (!floatWin || floatWin.isDestroyed()) createFloatWin(); else floatWin.show();
+    });
   });
-});
+}
 // 主窗口关闭只是隐藏、悬浮球常驻，正常情况下不会触发；兜底处理异常路径。
 app.on('window-all-closed', () => {
   if (quitting) return;
@@ -584,4 +620,10 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 // 任何退出路径（含系统关机、Cmd+Q）都放行窗口关闭并清理采集资源
-app.on('before-quit', () => { quitting = true; stopWorker(); closeCsv(); stopFanSafely(); });
+app.on('before-quit', () => {
+  quitting = true;
+  if (tray) { tray.destroy(); tray = null; }
+  stopWorker();
+  closeCsv();
+  stopFanSafely();
+});
