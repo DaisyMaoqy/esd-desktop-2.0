@@ -14,7 +14,7 @@
 
 ### 方式 B：源码启动（开发调试用）
 ```bash
-cd E:\mqy\静电\esd-desktop-2.0
+cd E:\mqy\git\esd-desktop-2.0
 npm start
 ```
 或直接双击本目录的 **`启动.bat`**（自动处理 Node 路径）。
@@ -154,10 +154,10 @@ npm run dist
 
 ## 七、与 esd-demo 的关系
 
-- **esd-demo**（`E:\mqy\静电\esd-demo`）是原来的网页大屏 Demo
+- **esd-demo**（`E:\mqy\git\esd-demo`）是原来的网页大屏 Demo
 - **本工具**是独立新建的桌面应用，复用了它的配色风格、四款型号和寄存器解析逻辑
 - 现场演示推荐：给客户看实时数据用这个桌面工具；讲数据从传感器到页面的过程用 `E:\mqy\静电\静电数据流转演示\静电数据流转演示-从传感器到页面.html`
-- 三个项目已统一收纳到 `E:\mqy\静电\` 目录下（本版目录 `esd-desktop-2.0`）
+- 三个项目已统一收纳到 `E:\mqy\git\` 目录下（本版目录 `esd-desktop-2.0`）
 
 ---
 
