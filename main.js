@@ -274,10 +274,16 @@ function broadcastAlarmConfig() {
 }
 
 // ---------- 离子风机联动（模拟验证版） ----------
+// 点动开豁免：点一下开保持，直到点动关/切模式/停机/新一轮采集复位。
+// 声明提前到 broadcastFanState 之前，避免状态机初始化回调先广播时触发暂时性死区。
+let testHoldOn = false;
+
 // 广播风机状态到主界面与悬浮球；两处 UI 只做展示，不参与判级。
+// 附带 jogHold 让界面如实显示「点动试开中」，避免强关模式下风机实转却显示强制关闭。
 function broadcastFanState(state) {
-  sendToRenderer('fan-state', state);
-  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-fan-state', state);
+  const s = Object.assign({}, state, { jogHold: testHoldOn });
+  sendToRenderer('fan-state', s);
+  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-fan-state', s);
 }
 
 // ---------- 风机继电器配置（ESD-CONFIG/fan-relay-config.json） ----------
@@ -368,6 +374,7 @@ function stopFanSafely() {
   if (!fanController || fanController.shutdownDone) return;  // 避免 quit 与 before-quit 重复写安全位
   expectedExit = true;   // P1-3：接下来 worker 的 exit 是本次主动停止导致的，属预期内
   clearTestHold();       // 退出不豁免点动，确保停机帧发出、对账不再放行
+  refreshHwExpected();  // 点动保持期间 expectedOn=true，退出后立即刷新，避免界面残留「状态不一致」
   fanController.onSourceStatus(false);
   fanController.shutdown();
   // 真实 TCP 执行器：停机帧已同步写出，稍等再关连接，确保数据到达设备。
@@ -405,11 +412,7 @@ function resetFanForNewSession() {
   // 停机（不经状态机，TCP 未就绪只记日志、不会误进 FAULT），让自动判级从干净待机开始；
   // 1Hz 对账继续兜底。上一会话本来处于开启态时同样先对齐硬件。
   if (jogHold || r.wasOn) alignFanHardwareSafe('新一轮采集：清除点动保持/开启态，硬件安全对齐');
-  // 旧硬件快照的 expectedOn 还是点动保持时的 true，立即刷新，避免界面短暂显示「状态不一致」。
-  if (lastHwSnapshot) {
-    lastHwSnapshot = Object.assign({}, lastHwSnapshot, { expectedOn: fanExpectedOn() });
-    broadcastFanHardware(lastHwSnapshot);
-  }
+  refreshHwExpected();   // 旧快照的 expectedOn 还是点动保持时的 true，立即刷新
   broadcastFanState(r.state);
   if (jogHold || r.wasOn) {
     sendToRenderer('worker-message', {
@@ -457,7 +460,7 @@ const HW_POLL_MS = 1000;
 const ON_STATES = ['ON', 'MANUAL_ON', 'START_PENDING', 'STOP_PENDING'];
 const RECONCILE_GRACE_MS = 2500;   // 发闭合帧后宽限：等确认帧走完，避免误判刚启动为脱节
 const RECONCILE_COOLDOWN_MS = 5000; // 补停后冷却：连接问题时避免刷屏发帧
-let testHoldOn = false;            // 点动开豁免：点一下开保持，直到点动关/切模式/停机
+// testHoldOn 已在 broadcastFanState 之前声明（见文件上方），此处不再重复声明。
 let lastReconcileStopAt = 0;
 let hwPollTimer = null;
 let lastHwSnapshot = null;
@@ -474,6 +477,15 @@ function broadcastFanHardware(hw) {
   lastHwSnapshot = hw;
   sendToRenderer('fan-hardware-status', hw);
   if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-fan-hardware', hw);
+}
+
+/** 点动豁免变化/会话复位后，立即刷新硬件快照的期望值并重算 mismatch，
+ *  避免界面在下一拍轮询前短暂显示「状态不一致」。 */
+function refreshHwExpected() {
+  if (!lastHwSnapshot) return;
+  const hw = Object.assign({}, lastHwSnapshot, { expectedOn: fanExpectedOn() });
+  hw.mismatch = hw.ok && !hw.stale && (!!hw.do1 !== !!hw.expectedOn);
+  broadcastFanHardware(hw);
 }
 
 /** 对账：期望停机但硬件 DO1 闭合 → 宽限/冷却过后补发停机帧。 */
@@ -849,29 +861,35 @@ ipcMain.on('stop采集', () => {
 
 // ---------- 风机联动 IPC ----------
 ipcMain.on('fan-set-mode', (e, mode) => {
+  const hadJog = testHoldOn;   // 切模式前是否处于「点动试开」（硬件实际闭合）
   clearTestHold();   // 切模式后不再豁免点动，允许对账纠正遗留闭合
   const prev = fanController.getState();
   const st = fanController.setMode(mode);
   // 切回自动且来源不是开启态时，setMode 按设计不发帧（强关/故障/待机都认为已停）。
   // 这里尽力补一帧停机让硬件当场对齐，避免「强开→强关→自动」连切后残留闭合
   // 只能等下一拍对账，观感上像"切换失败"。失败不影响状态机与界面。
-  if (mode === 'auto' && st.state === 'OFF' && ON_STATES.indexOf(prev.state) < 0) {
-    alignFanHardwareSafe('切回自动模式，硬件安全对齐');
+  // 退出点动试开时同样要当场对齐：期间硬件真闭合、setMode 却认为已停而不发帧，
+  // 只靠 1Hz 对账补停会拖过宽限/冷却，界面已显示新模式而风机还在转。
+  const fromJog = hadJog && mode !== 'manual-on';   // 切强开本就要开机，无需对齐
+  const toAutoIdle = mode === 'auto' && st.state === 'OFF' && ON_STATES.indexOf(prev.state) < 0;
+  if (fromJog || toAutoIdle) {
+    alignFanHardwareSafe(fromJog ? '退出点动试开，硬件安全对齐' : '切回自动模式，硬件安全对齐');
   }
+  refreshHwExpected();
   broadcastFanState(st);
 });
 ipcMain.on('fan-test', (e, action) => {
   const result = fanController.test(action);
   // 点动是瞬时动作、不改变状态机 state；用 testHoldOn 标记豁免，避免对账把点动开的风机立刻停掉。
-  // 强关闭锁下点动开：控制器已立即补发停机帧恢复闭锁（FAN_TEST_RESTORE），此时不能再置豁免，
-  // 否则对账会永久放行、界面的硬件期望值也与「强关」状态矛盾。
-  const restoringLock = action === 'on' && fanController.getState().mode === 'manual-off';
-  if (result && result.ok !== false) testHoldOn = (action === 'on') && !restoringLock;
+  // 强关模式下也允许临时试开（现场试接线）：自动判级仍被强关闭锁，mode/state 不变，
+  // 恢复由点动关 / 切模式 / 停止采集 / 新一轮采集复位统一清场并补停机帧。
+  if (result && result.ok !== false) testHoldOn = (action === 'on');
+  refreshHwExpected();
   broadcastFanState(fanController.getState());
   if (e && e.reply) e.reply('fan-command', result);
 });
 ipcMain.on('fan-get-state', e => {
-  if (e && e.reply) e.reply('fan-state', fanController.getState());
+  if (e && e.reply) e.reply('fan-state', Object.assign({}, fanController.getState(), { jogHold: testHoldOn }));
 });
 ipcMain.on('fan-get-hardware', e => {
   const hw = lastHwSnapshot || { ok: false, simulated: !fanRelayConfig.enabled, error: '尚未读取到硬件状态' };

@@ -352,10 +352,9 @@ class FanController {
       ok: !!(result && result.ok !== false),
       simulated: !!(result && result.simulated)
     };
-    // 强制关闭闭锁下点动开启后立即再次关闭，避免闭锁被测试动作破坏。
-    if (action === 'on' && this.mode === 'manual-off' && result && result.ok !== false) {
-      this._command('off', '点动测试后恢复强制关闭闭锁', 'FAN_TEST_RESTORE');
-    }
+    // 强关模式下也允许点动开临时试机（现场试接线）：这里不补发恢复帧，
+    // 由主进程的 testHoldOn 豁免与切模式/停止采集/新一轮采集的恢复路径统一清场。
+    // 自动判级仍被强关闭锁，点动只是临时手动试开，不改变 mode / state。
     return result;
   }
 

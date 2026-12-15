@@ -158,13 +158,16 @@ function renderFan(s){
   if(!s) return;
   const map = { OFF:'待机', START_PENDING:'确认中', ON:'运行', STOP_PENDING:'确认中',
     MANUAL_ON:'强开', MANUAL_OFF:'闭锁', FAULT:'故障' };
-  const cls = (s.state==='ON'||s.state==='MANUAL_ON') ? 'on'
+  // 点动试开时状态机仍是强关/待机，但风机实际在转，徽标需与主界面一致显示，避免误判不同步。
+  const jog = !!s.jogHold && s.state !== 'FAULT';
+  const cls = (jog || s.state==='ON'||s.state==='MANUAL_ON') ? 'on'
     : s.state==='FAULT' ? 'fault'
     : (s.state==='START_PENDING'||s.state==='STOP_PENDING') ? 'pending' : '';
   const fan = $('ffan');
   fan.className = 'fan' + (cls ? ' ' + cls : '');
-  $('ffanText').textContent = '风机:' + (map[s.state] || '--');
-  fan.title = '风机：' + (s.statusLabel || map[s.state] || '--') + (s.reason ? ' · ' + s.reason : '');
+  $('ffanText').textContent = '风机:' + (jog ? '试开' : (map[s.state] || '--'));
+  fan.title = '风机：' + (jog ? '点动试开中（点动关或切模式恢复）'
+    : (s.statusLabel || map[s.state] || '--')) + (s.reason ? ' · ' + s.reason : '');
   fan.setAttribute('aria-label', fan.title);
 }
 if(api && api.onFanState) api.onFanState(renderFan);
