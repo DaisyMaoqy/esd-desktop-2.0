@@ -509,7 +509,9 @@ function reconcileHardware(hw) {
   try { r = fanTransport.turnOff('硬件对账：软件待机但风机实际闭合，自动补发停机'); } catch (e) {}
   const ok = !!(r && r.ok);
   sendToRenderer('worker-message', {
-    type: ok ? 'status' : 'error',
+    // 成功提示用 'log' 而非 'status'：不带 connected 的 status 会被界面当成"连接断开"，
+    // 把连接态打回 idle（start/stop 按钮错乱、强开/强关被误恢复显示）。失败仍走 error 提示条。
+    type: ok ? 'log' : 'error',
     msg: ok ? '⚠ 检测到风机实际仍闭合（界面待机），已自动补发停机帧'
             : '⚠ 检测到风机实际仍闭合，但补发停机帧失败：' + ((r && r.error) || '连接未就绪')
   });

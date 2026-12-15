@@ -150,6 +150,8 @@
   .hwstate.hw-mismatch{color:var(--red);border-color:var(--red);background:rgba(255,80,80,.10)}
   .fanbar-acts{display:flex;gap:6px}
   .fanbar-acts .btn{padding:4px 9px;font-size:11px}
+  /* .btn 自身 display:inline-flex 会覆盖 UA 的 [hidden]，需显式规则让隐藏生效 */
+  .fanbar-acts .btn[hidden]{display:none}
   .fanbar-acts .fanmode.active{border-color:var(--ok);color:var(--ok);
     background:rgba(38,245,165,.10)}
   /* 曲线区：固定 CSS 视口 1087×668 下连接栏会折成两行，曲线高度收到 164px，
@@ -603,6 +605,13 @@ function setConnState(next){
   $('stop').disabled  = !online && !busy;   // connecting 时 stop 可用（可取消）
   $('start').textContent = busy ? '连接中…' : '开始采集';
   $('start').classList.toggle('busy', busy);
+  // 采集运行中只显示「自动 / 点动开 / 点动关」，停止后再显示「强开 / 强关」。
+  // 挂在统一连接态上（status:true/false 驱动），比按钮点击更可靠：
+  // 启动失败或 worker 意外退出会自动恢复，不会出现按钮一直藏起来。
+  // 开始采集时 resetFanForNewSession() 已无条件复位为自动模式，运行中无需强开/强关。
+  const collecting = next !== 'idle';
+  $('fanOn').hidden  = collecting;
+  $('fanOff').hidden = collecting;
   const dot = $('stDot');
   if(online){
     dot.className = 'dot on';                          // --ok
