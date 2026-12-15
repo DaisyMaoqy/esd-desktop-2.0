@@ -389,7 +389,16 @@ const fanController = new FanController({
     tMaxRunMs: 60000, tDataTimeoutMs: 5000, cmdRetry: 3
   },
   transport: fanTransport,
-  onStateChange: state => broadcastFanState(state),
+  // 点动保持只在 state=OFF 时才有意义；状态机因自动判级/故障/超时离开 OFF 时必须清除，
+  // 否则联动停止回 OFF 后 testHoldOn 残留、fanExpectedOn() 恒 true，导致对账永不补停。
+  // START_PENDING 是可取消中间态，保留点动豁免。用户主动操作的清理由各自 IPC 处理。
+  onStateChange: state => {
+    if (testHoldOn && state.state !== 'OFF' && state.state !== 'START_PENDING') {
+      clearTestHold();
+      refreshHwExpected();
+    }
+    broadcastFanState(state);
+  },
   onEvent: event => {
     writeFanEventRow(fanController.getState(), event);
     broadcastFanState(fanController.getState());
