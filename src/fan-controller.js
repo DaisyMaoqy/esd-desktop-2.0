@@ -141,12 +141,22 @@ class FanController {
   }
 
   /**
-   * 向模拟执行器发指令；失败按 cmdRetry 次数重试，仍失败进入 FAULT。
+   * 向执行器发指令；失败按 cmdRetry 次数重试，仍失败进入 FAULT。
+   *
+   * opts.retryOnLoss=true 时，若 transport 提供 isReady() 且当前链路未就绪
+   * （串口服务器 TCP 空闲断链、正在重连），改为「软失败」：不立即进 FAULT、不写
+   * COMMAND_FAILED 告警，交给调用方在下一数据帧链路恢复后原样重发本条指令。
+   * 这样瞬断只造成一次延迟，不会闭锁自动联动、错过整段红色电压窗口。
    * @returns {{ok:boolean, simulated:boolean}}
    */
-  _command(action, reason, eventType) {
+  _command(action, reason, eventType, opts) {
     const method = action === 'on' ? 'turnOn' : 'turnOff';
-    const attempts = Math.max(1, Number(this.config.cmdRetry) || 1);
+    const o = opts || {};
+    let linkDown = false;
+    if (o.retryOnLoss && this.transport && typeof this.transport.isReady === 'function') {
+      try { linkDown = !this.transport.isReady(); } catch (e) { linkDown = false; }
+    }
+    const attempts = linkDown ? 1 : Math.max(1, Number(this.config.cmdRetry) || 1);
     let result = { ok: false, simulated: true, error: '未配置风机执行器' };
     let attempt = 0;
     for (; attempt < attempts; attempt++) {
@@ -159,6 +169,18 @@ class FanController {
         result = { ok: false, simulated: true, error: e.message };
       }
       if (result && result.ok !== false) break;
+      // 链路未就绪时无需同步连发重试（TCP 重连是异步的），提前跳出。
+      if (linkDown) break;
+    }
+    // 软失败：链路未就绪导致的失败，原样返回给调用方安排下一帧重发，不闭锁状态机。
+    if (linkDown && result && result.ok === false) {
+      const msg = (result && result.error) || '风机链路未就绪，待重连后重发';
+      this.lastCommand = {
+        action: action, reason: reason || '', at: this._stamp(), ts: this.now(),
+        ok: false, simulated: !!(result && result.simulated), attempts: attempt + 1,
+        error: msg, deferred: true
+      };
+      return { ok: false, simulated: !!(result && result.simulated), error: msg, deferred: true };
     }
     this.lastCommand = {
       action: action,
@@ -220,19 +242,36 @@ class FanController {
     // 收到数据即视为数据源在线（也可由主进程的 status 消息显式通知）。
     if (!this.sourceConnected) this.onSourceStatus(true);
 
+    // 链路保活：只要继电器 TCP 不在就绪态，每帧尝试重连（幂等）。
+    // 串口服务器常在待机空闲后踢掉连接，等 START_PENDING 才 warmUp 只有 100ms 窗口、
+    // 来不及完成三次握手；提前到每帧探测可让链路在红色预警确认期内就恢复。
+    if (this.transport && typeof this.transport.isReady === 'function' &&
+        typeof this.transport.warmUp === 'function') {
+      try {
+        if (!this.transport.isReady()) this.transport.warmUp();
+      } catch (e) { /* warmUp 内部已吞异常，这里再兜一层 */ }
+    }
+
     const now = this.now();
     const red = this.lastLevel === 3 || this.rules.shouldStart(this.lastAbsVolt, this.config);
     const low = this.rules.shouldStop(this.lastAbsVolt, this.config);
 
     // 指令失败型 FAULT 自愈：继电器瞬时断链（待机空闲被串口服务器踢掉等）会让启动/停止帧
-    // 发送失败而进 FAULT，但传感器数据源始终在线，旧逻辑只在 onSourceStatus(false→true) 时
-    // 解除 FAULT，导致永久闭锁——表现为「待机一会后重新触发联动失败」。
-    // 这里：数据源在线 + 距故障已过冷却期 + alarm 是 COMMAND_FAILED 时，自动解除闭锁回待机，
-    // 让后续数据帧重新驱动判级。数据源超时型 FAULT（DATA_TIMEOUT）因 sourceConnected=false 不会误伤。
+    // 发送失败而进 FAULT，但传感器数据源始终在线，旧逻辑要死等 faultRecoverMs（8s）才解除，
+    // 往往把整段红色电压窗口耗光——表现为「待机后/多次联动后重新触发联动失败」。
+    // 现在：数据源在线 + alarm 为 COMMAND_FAILED 时，只要继电器链路已恢复（transport.isReady()）
+    // 就立即自愈；链路仍未恢复则保留 8s 兜底自愈，避免设备永久离线时死等。
+    // 数据源超时型 FAULT（DATA_TIMEOUT）因 sourceConnected=false 不会误伤。
     if (this.state === 'FAULT' && this.sourceConnected && this.alarm &&
         this.alarm.type === 'COMMAND_FAILED') {
-      const recoveredAt = this.since + (Number(this.config.faultRecoverMs) || 8000);
-      if (now >= recoveredAt) {
+      const elapsed = now - this.since;
+      const recoverMs = Number(this.config.faultRecoverMs) || 8000;
+      let linkReady = false;
+      if (this.transport && typeof this.transport.isReady === 'function') {
+        try { linkReady = !!this.transport.isReady(); } catch (e) { linkReady = false; }
+      }
+      // 最短驻留 200ms，避免刚进 FAULT 的同一瞬间又自愈造成抖动刷屏。
+      if (elapsed >= 200 && (linkReady || elapsed >= recoverMs)) {
         this.alarm = null;
         this._setState('OFF', '风机通信恢复，故障闭锁自动解除，重新等待判级');
         this._emit('FAULT_CLEARED', '风机指令通信恢复，故障自动解除，联动继续');
@@ -272,11 +311,18 @@ class FanController {
           this._setState('OFF', '红色预警消失，取消启动');
           this._emit('START_CANCELLED', '电压回落，未达到持续确认时间');
         } else if (now - this.pendingSince >= this.config.tOnMs) {
-          this.pendingSince = null;
           const reason = '红色预警持续 ' + this.lastAbsVolt.toFixed(0) + ' V';
+          // retryOnLoss：链路未就绪时返回 deferred 软失败，不进 FAULT。
+          const r = this._command('on', reason, 'FAN_START', { retryOnLoss: true });
+          if (r && r.deferred === true) {
+            // 链路重连中：保持 PENDING、重置确认计时，下一帧原样重发启动指令。
+            this.pendingSince = now;
+            this._emit('FAN_CMD_DEFERRED', '风机链路重连中，启动指令延后重发');
+            break;
+          }
+          this.pendingSince = null;
           this._setState('ON', reason);
           this.onSince = now;
-          this._command('on', reason, 'FAN_START');
         }
         break;
 
@@ -296,11 +342,17 @@ class FanController {
           this._setState('ON', '电压回升，取消停止');
           this._emit('STOP_CANCELLED', '电压高于停止阈值，风机继续运行');
         } else if (now - this.pendingSince >= this.config.tOffMs) {
-          this.pendingSince = null;
           const reason = '电压恢复至 ' + this.lastAbsVolt.toFixed(0) + ' V 持续确认';
+          // retryOnLoss：链路未就绪时软失败，保持 STOP_PENDING 下一帧重发，不进 FAULT。
+          const r = this._command('off', reason, 'FAN_STOP', { retryOnLoss: true });
+          if (r && r.deferred === true) {
+            this.pendingSince = now;
+            this._emit('FAN_CMD_DEFERRED', '风机链路重连中，停止指令延后重发');
+            break;
+          }
+          this.pendingSince = null;
           this._setState('OFF', reason);
           this.onSince = null;
-          this._command('off', reason, 'FAN_STOP');
         }
         break;
 

@@ -437,6 +437,16 @@ class TcpFanTransport {
     }
   }
 
+  /**
+   * 链路是否真正可用（可立即写控制帧）。供状态机在 COMMAND_FAILED 型 FAULT 中判定
+   * “连接已恢复”用：仅 connected=true 才算就绪，connecting 阶段写帧仍会失败。
+   * 这样 FAULT 能在继电器重连成功后立即自愈，而不是固定死等冷却时间、
+   * 把整个红色电压窗口耗光（表现为“待机后/多次联动后触发不了联动”）。
+   */
+  isReady() {
+    return !!(this.connected && this.socket && !this.socket.destroyed);
+  }
+
   /** 返回连接状态（含最近一次硬件真实状态），供状态查询/诊断使用。 */
   status() {
     return {
