@@ -14,6 +14,7 @@ const { gradeByVoltage, deriveFanStopV } = esdRules;
 const { FanController } = require('./src/fan-controller.js');
 const { MockFanTransport } = require('./src/fan-transport.js');
 const { TcpFanTransport } = require('./src/fan-transport-tcp.js');
+const { probeSensorTcp } = require('./src/sensor-tcp-probe.js');
 
 let win = null;
 let worker = null;
@@ -737,12 +738,26 @@ ipcMain.on('list-ports', () => {
   });
 });
 
+// ---------- 串口服务器 TCP「测试连接」 ----------
+// 探测逻辑抽在 src/sensor-tcp-probe.js：复用真实采集子进程（同一套采集帧/切帧/解析），
+// 短命跑一次，收到一帧合法传感器数据即成功；超时或连接失败给出可排查的诊断。
+ipcMain.handle('sensor-tcp-test', (e, cfg) => probeSensorTcp(cfg));
+
 ipcMain.on('start采集', (e, cfg) => {
   if (cfg.saveCsv) openCsv(); else closeCsv();
-  const args = cfg.mock
-    ? ['--mock']
-    : ['--port', cfg.port, '--baud', String(cfg.baud || 115200), '--slave', String(cfg.slave || 1),
-       '--interval', String(cfg.interval || 1000)];
+  let args;
+  if (cfg.mock) {
+    args = ['--mock'];
+  } else if (cfg.connType === 'tcp') {
+    // 串口服务器 TCP 透明传输：IP + 端口 + 从站地址（波特率由串口服务器侧配置，不在此传）
+    args = ['--tcp-host', cfg.tcpHost,
+            '--tcp-port', String(cfg.tcpPort || 4001),
+            '--slave', String(cfg.slave || 1),
+            '--interval', String(cfg.interval || 1000)];
+  } else {
+    args = ['--port', cfg.port, '--baud', String(cfg.baud || 115200), '--slave', String(cfg.slave || 1),
+            '--interval', String(cfg.interval || 1000)];
+  }
   startWorker(args);
 });
 

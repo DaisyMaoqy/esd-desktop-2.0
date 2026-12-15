@@ -84,6 +84,12 @@
   .btn.ghost:hover:not(:disabled){background:rgba(8,28,56,.85);border-color:var(--cyan)}
   .conn .sep{width:1px;height:24px;background:var(--panel-line)}
   .conn .hint{font-size:11px;color:var(--txt-dim);margin-left:auto}
+  .conn .conn-group{display:flex;align-items:center;gap:12px}
+  .conn .conn-group[hidden]{display:none}
+  .conn input[type=text].tcp-ip{width:132px}
+  .conn .tcp-test-badge{font-size:11px;white-space:nowrap}
+  .conn .tcp-test-badge.ok{color:var(--ok)}
+  .conn .tcp-test-badge.fail{color:var(--red)}
 
   /* 主区 */
   .main{display:grid;grid-template-columns:1.1fr 1fr;gap:12px;flex:1;min-height:0}
@@ -203,14 +209,34 @@
   </div>
 
   <div class="conn">
-    <div class="item"><label>串口</label>
-      <select id="port"><option value="">-- 选择串口 --</option></select>
-      <button class="btn ghost" id="refresh" style="padding:6px 10px">刷新</button>
+    <div class="item"><label>连接类型</label>
+      <select id="connType">
+        <option value="serial">本地串口</option>
+        <option value="tcp">串口服务器(TCP)</option>
+      </select>
     </div>
     <div class="sep"></div>
-    <div class="item"><label>波特率</label>
-      <select id="baud"><option>115200</option><option>9600</option><option>19200</option><option>38400</option></select>
+    <div class="conn-group" id="localConn">
+      <div class="item"><label>串口</label>
+        <select id="port"><option value="">-- 选择串口 --</option></select>
+        <button class="btn ghost" id="refresh" style="padding:6px 10px">刷新</button>
+      </div>
+      <div class="sep"></div>
+      <div class="item"><label>波特率</label>
+        <select id="baud"><option>115200</option><option>9600</option><option>19200</option><option>38400</option></select>
+      </div>
     </div>
+    <div class="conn-group" id="tcpConn" hidden>
+      <div class="item"><label>服务器 IP</label>
+        <input type="text" class="tcp-ip" id="tcpHost" value="192.168.1.233">
+      </div>
+      <div class="item"><label>端口</label>
+        <input type="number" id="tcpPort" value="4001" min="1" max="65535" step="1">
+      </div>
+      <button class="btn ghost" id="tcpTest" type="button" style="padding:6px 10px">测试连接</button>
+      <span class="tcp-test-badge" id="tcpTestBadge" hidden></span>
+    </div>
+    <div class="sep"></div>
     <div class="item"><label>从站地址</label><input type="number" id="slave" value="1" min="1" max="15"></div>
     <div class="item"><label>轮询(ms)</label><input type="number" id="interval" value="1000" min="200" step="100"></div>
     <div class="sep"></div>
@@ -658,7 +684,39 @@ if(api){
       }
     }
   });
+  // 连接类型切换：本地串口 / 串口服务器(TCP)，两组参数互斥显示
+  function applyConnType(){
+    const isTcp = $('connType').value === 'tcp';
+    $('localConn').hidden = isTcp;
+    $('tcpConn').hidden = !isTcp;
+    $('refresh').style.display = isTcp ? 'none' : '';
+  }
+  $('connType').addEventListener('change', applyConnType);
+  applyConnType();
   $('refresh').onclick=()=>api.listPorts();
+  // 串口服务器 TCP 测试连接：连一次并读一帧传感器数值，验证 IP/端口/从站/接线是否真的通
+  $('tcpTest').onclick=async ()=>{
+    const host=$('tcpHost').value.trim(), port=+$('tcpPort').value, slave=+$('slave').value;
+    const btn=$('tcpTest'), badge=$('tcpTestBadge');
+    if(!host){ showNotice('请填写串口服务器 IP', {kind:'info'}); return; }
+    if(!(port>0 && port<=65535)){ showNotice('端口需在 1~65535 之间', {kind:'info'}); return; }
+    btn.disabled=true; btn.textContent='测试中…'; badge.hidden=true;
+    try{
+      const r=await api.sensorTcpTest({tcpHost:host, tcpPort:port, slave:slave});
+      if(r && r.ok){
+        badge.textContent='✓ 收到数据'; badge.className='tcp-test-badge ok';
+        showNotice('✓ 连接正常 · ' + r.msg, {kind:'info'});
+      }else{
+        badge.textContent='✗ 未收到数据'; badge.className='tcp-test-badge fail';
+        showNotice('测试失败：' + (r && r.msg ? r.msg : '未知错误'));
+      }
+    }catch(err){
+      badge.textContent='✗ 测试异常'; badge.className='tcp-test-badge fail';
+      showNotice('测试失败：' + (err && err.message ? err.message : String(err)));
+    }finally{
+      badge.hidden=false; btn.disabled=false; btn.textContent='测试连接';
+    }
+  };
   // P2-1：运行中切换勾选不立即新建文件（选"下次生效"），给青色 info 提示
   $('saveCsv').addEventListener('change', ()=>{
     if(connState==='online' || connState==='connecting'){
@@ -666,14 +724,27 @@ if(api){
     }
   });
   $('start').onclick=()=>{
-    const port=$('port').value;
-    if(!port){ showNotice('请先选择串口', {kind:'info'}); return; }
+    const isTcp = $('connType').value === 'tcp';
+    let cfg;
+    if(isTcp){
+      const host = $('tcpHost').value.trim();
+      const tp = +$('tcpPort').value;
+      if(!host){ showNotice('请填写串口服务器 IP', {kind:'info'}); return; }
+      if(!(tp>0 && tp<=65535)){ showNotice('端口需在 1~65535 之间', {kind:'info'}); return; }
+      cfg = {connType:'tcp', tcpHost:host, tcpPort:tp,
+        slave:+$('slave').value, interval:+$('interval').value, saveCsv:$('saveCsv').checked};
+      curPort = host + ':' + tp;
+    }else{
+      const port=$('port').value;
+      if(!port){ showNotice('请先选择串口', {kind:'info'}); return; }
+      cfg = {connType:'serial', port, baud:+$('baud').value, slave:+$('slave').value,
+        interval:+$('interval').value, saveCsv:$('saveCsv').checked};
+      curPort = port;
+    }
     unlockAudio();
-    curPort = port;
     if(!$('saveCsv').checked) $('csvInfo').textContent='';
     setConnState('connecting');                                   // ★ P2-10 立即反馈
-    api.start({port, baud:+$('baud').value, slave:+$('slave').value,
-      interval:+$('interval').value, saveCsv:$('saveCsv').checked});
+    api.start(cfg);
   };
   $('stop').onclick=()=>{
     setConnState('idle');                                         // ★ 乐观回退按钮

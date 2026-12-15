@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld('esdApi', {
   // 启动/停止采集
   start: cfg => ipcRenderer.send('start采集', cfg),
   stop: () => ipcRenderer.send('stop采集'),
+  // 串口服务器 TCP 测试连接：连一次并发采集帧，返回是否收到传感器数值（invoke/handle 配对）
+  sensorTcpTest: cfg => ipcRenderer.invoke('sensor-tcp-test', cfg),
 
   // 接收采集子进程消息（status / data / error）
   onMessage: callback => ipcRenderer.on('worker-message', (e, msg) => callback(msg)),

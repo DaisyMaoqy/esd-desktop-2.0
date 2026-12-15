@@ -5,6 +5,8 @@
  * 用法：
  *   node serial-worker.js --list                       列出可用串口
  *   node serial-worker.js --port COM3 [--baud 115200] [--slave 1] [--interval 1000]
+ *   node serial-worker.js --tcp-host 192.168.1.233 --tcp-port 4001 [--slave 1] [--interval 1000]
+ *                                                       串口服务器 TCP 透明传输模式
  *   node serial-worker.js --mock                       模拟模式（无硬件也能验证界面）
  *
  * 消息协议（ stdout 每行一条 JSON ）：
@@ -93,12 +95,47 @@ async function listPorts() {
   }
 }
 
-// ---------- 真实串口采集 ----------
+// ---------- Modbus RTU 响应切帧（串口/TCP 透明传输共用） ----------
+// 不假定缓冲区首字节就是帧头，主动搜索 [从站地址, 0x04]，按 count 推出整帧长度
+// 后用 CRC 确认；确认失败只前进 1 字节重同步。返回剩余未消费的缓冲区。
+function feedBuffer(buf, slave, onData) {
+  // 加固切帧：不假定缓冲区首字节就是帧头，主动搜索 [从站地址, 0x04]，
+  // 按 count 推出整帧长度后用 CRC 确认；确认失败只前进 1 字节重同步，
+  // 不再整段丢弃（原逻辑遇查询回显/杂散字节会把同一批里的有效响应一起丢掉，
+  // 且错位时把从站地址 0x01 当成"功能码"报出，提示语严重误导排查方向）。
+  for (;;) {
+    if (buf.length < 5) break;
+    let idx = -1;
+    for (let i = 0; i + 1 < buf.length; i++) {
+      if (buf[i] === slave && buf[i + 1] === 0x04) { idx = i; break; }
+    }
+    if (idx < 0) { buf = buf.slice(-3); break; }          // 无帧头，只保留可能是半帧的尾部
+    if (idx > 0) buf = buf.slice(idx);                    // 丢弃帧前的回显/噪声
+    const count = buf[2];
+    const need = 3 + count + 2;                            // 地址 + 功能码 + 字节数 + 数据 + CRC
+    if (buf.length < need) break;                          // 整帧未到齐，等下一个 data 事件
+    const gotCrc = buf[need - 2] | (buf[need - 1] << 8);
+    if (modbusCrc16(buf.slice(0, need - 2)) !== gotCrc) { buf = buf.slice(1); continue; }  // 假帧头，前进1字节
+    const frame = buf.slice(0, need);
+    buf = buf.slice(need);
+    try {
+      onData(parseDeviceFrame(frame, slave));
+    } catch (e) {
+      send({ type: 'error', msg: '解析失败：' + e.message });
+    }
+  }
+  return buf;
+}
+
+// ---------- 采集参数 ----------
 let port = null;
 let slaveId = parseInt(arg('--slave', '1'), 10);
 const baudRate = parseInt(arg('--baud', '115200'), 10);
 const interval = parseInt(arg('--interval', '1000'), 10);
+const tcpHost = arg('--tcp-host', '');
+const tcpPort = parseInt(arg('--tcp-port', '4001'), 10);
 
+// ---------- 真实串口采集 ----------
 async function startLive(portPath) {
   port = new SerialPort({ path: portPath, baudRate, dataBits: 8, stopBits: 1, parity: 'none', autoOpen: false });
 
@@ -113,32 +150,7 @@ async function startLive(portPath) {
   port.on('data', chunk => {
     buf = Buffer.concat([buf, chunk]);
     if (buf.length > 4096) buf = buf.slice(buf.length - 4096);   // 防止持续垃圾数据时无限增长
-    // 加固切帧：不假定缓冲区首字节就是帧头，主动搜索 [从站地址, 0x04]，
-    // 按 count 推出整帧长度后用 CRC 确认；确认失败只前进 1 字节重同步，
-    // 不再整段丢弃（原逻辑遇查询回显/杂散字节会把同一批里的有效响应一起丢掉，
-    // 且错位时把从站地址 0x01 当成"功能码"报出，提示语严重误导排查方向）。
-    for (;;) {
-      if (buf.length < 5) break;
-      let idx = -1;
-      for (let i = 0; i + 1 < buf.length; i++) {
-        if (buf[i] === slaveId && buf[i + 1] === 0x04) { idx = i; break; }
-      }
-      if (idx < 0) { buf = buf.slice(-3); break; }        // 无帧头，只保留可能是半帧的尾部
-      if (idx > 0) buf = buf.slice(idx);                  // 丢弃帧前的回显/噪声
-      const count = buf[2];
-      const need = 3 + count + 2;                          // 地址 + 功能码 + 字节数 + 数据 + CRC
-      if (buf.length < need) break;                        // 整帧未到齐，等下一个 data 事件
-      const gotCrc = buf[need - 2] | (buf[need - 1] << 8);
-      if (modbusCrc16(buf.slice(0, need - 2)) !== gotCrc) { buf = buf.slice(1); continue; }  // 假帧头，前进1字节
-      const frame = buf.slice(0, need);
-      buf = buf.slice(need);
-      try {
-        const data = parseDeviceFrame(frame, slaveId);
-        send({ type: 'data', data });
-      } catch (e) {
-        send({ type: 'error', msg: '解析失败：' + e.message });
-      }
-    }
+    buf = feedBuffer(buf, slaveId, data => send({ type: 'data', data }));
   });
 
   port.on('error', err => {
@@ -163,6 +175,80 @@ async function startLive(portPath) {
   const cleanup = () => {
     clearInterval(timer);
     if (port && port.isOpen) port.close();
+    process.exit(0);
+  };
+  process.on('SIGTERM', cleanup);
+  process.on('SIGINT', cleanup);
+}
+
+// ---------- 串口服务器 TCP 透明传输采集 ----------
+// 串口服务器配成 TCP Server + Raw data 时，电脑作为 TCP Client 连接其 IP:端口，
+// 写入的 Modbus RTU 帧被原样转发到对应串口，响应也原样返回——帧格式与串口模式完全一致。
+function startTcpLive(host, tcpport) {
+  const net = require('net');
+  let sock = null;
+  let buf = Buffer.alloc(0);
+  let busy = false;
+  let shouldReconnect = true;
+  let reconnectTimer = null;
+  let pollTimer = null;
+
+  const connect = () => {
+    if (sock && !sock.destroyed) return;
+    sock = new net.Socket();
+    sock.setNoDelay(true);
+    sock.setTimeout(10000);   // 10s 无数据视为链路异常，重连
+
+    sock.on('connect', () => {
+      buf = Buffer.alloc(0);
+      send({ type: 'status', connected: true, port: host + ':' + tcpport,
+             msg: '已连接串口服务器 ' + host + ':' + tcpport + '（从站 ' + slaveId + '）' });
+    });
+    sock.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length > 4096) buf = buf.slice(buf.length - 4096);
+      buf = feedBuffer(buf, slaveId, data => send({ type: 'data', data }));
+    });
+    sock.on('timeout', () => {
+      send({ type: 'error', msg: 'TCP 读超时，准备重连 ' + host + ':' + tcpport });
+      if (sock) sock.destroy();
+    });
+    sock.on('error', err => {
+      send({ type: 'error', msg: 'TCP 错误：' + (err.message || err.code) });
+    });
+    sock.on('close', () => {
+      send({ type: 'status', connected: false, port: host + ':' + tcpport, msg: 'TCP 连接已断开' });
+      sock = null;
+      if (shouldReconnect && !reconnectTimer) {
+        reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, 2000);
+      }
+    });
+    sock.connect(tcpport, host);
+  };
+
+  connect();
+
+  // 定时轮询：连接就绪且上一帧已处理完才写
+  pollTimer = setInterval(() => {
+    if (!sock || sock.destroyed || busy) return;
+    busy = true;
+    const frame = buildReadFrame(slaveId);
+    try {
+      sock.write(frame, err => {
+        busy = false;
+        if (err) send({ type: 'error', msg: '写 TCP 失败：' + err.message });
+      });
+    } catch (e) {
+      busy = false;
+      send({ type: 'error', msg: '写 TCP 失败：' + e.message });
+    }
+  }, interval);
+
+  const cleanup = () => {
+    shouldReconnect = false;
+    clearInterval(pollTimer);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (sock) { try { sock.destroy(); } catch (e) {} }
     process.exit(0);
   };
   process.on('SIGTERM', cleanup);
@@ -219,9 +305,18 @@ function startMock() {
 (async () => {
   if (has('--list')) return await listPorts();
   if (has('--mock')) return startMock();
+  // TCP 透明传输模式：串口服务器 TCP Server + Raw data
+  if (tcpHost) {
+    if (!(tcpPort > 0 && tcpPort <= 65535)) {
+      send({ type: 'error', msg: 'TCP 端口需在 1~65535 之间' });
+      process.exit(1);
+    }
+    return startTcpLive(tcpHost, tcpPort);
+  }
+  // 本地串口模式
   const portPath = arg('--port', '');
   if (!portPath) {
-    send({ type: 'error', msg: '请指定 --port 串口号，或使用 --list / --mock' });
+    send({ type: 'error', msg: '请指定 --port 串口号或 --tcp-host 串口服务器地址，或使用 --list / --mock' });
     process.exit(1);
   }
   try {
