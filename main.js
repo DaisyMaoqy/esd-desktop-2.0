@@ -385,9 +385,11 @@ function stopFanSafely() {
  * 开始采集 = 新的一次联动会话，先做会话级复位（不管上一会话风机处于什么状态）：
  *   清 testHoldOn / 对账冷却 → 重建被 destroy 的执行器 → 状态机复位到
  *   auto + OFF（清 FAULT 闭锁、退出锁）→ 重启 1Hz 读 DO 对账 → 广播状态。
- * 状态机自身不发停机帧，硬件若仍闭合由对账自动补停，避免 TCP 未就绪时误进 FAULT。
+ * 状态机自身不发停机帧；存在点动保持/开启态残留时由主进程直接向执行器补一帧安全对齐
+ * （不经 _command，避免 TCP 未就绪时开局误进 FAULT），1Hz 对账继续兜底。
  */
 function resetFanForNewSession() {
+  const jogHold = testHoldOn;     // 复位前是否处于「点动开保持」（风机实际在转，state 却是 OFF）
   clearTestHold();
   lastReconcileStopAt = 0;
   if (fanController.shutdownDone) {
@@ -397,10 +399,23 @@ function resetFanForNewSession() {
   }
   const r = fanController.resetForNewSession();
   if (hwPollTimer == null) startHardwarePolling();   // 上次停止已终止轮询链，重新起链
+  // 点动开是「点一下保持开」：只清 testHoldOn 不够，硬件触点仍闭合。若把清场完全
+  // 交给 1Hz 读 DO 对账，2.5s 宽限 / 5s 冷却 / 偶发读失败都会把补停拖后，风机一直转
+  // 而界面已是「自动待机」，观感就是「没切自动、不会联动」。这里直接走执行器当场补一帧
+  // 停机（不经状态机，TCP 未就绪只记日志、不会误进 FAULT），让自动判级从干净待机开始；
+  // 1Hz 对账继续兜底。上一会话本来处于开启态时同样先对齐硬件。
+  if (jogHold || r.wasOn) alignFanHardwareSafe('新一轮采集：清除点动保持/开启态，硬件安全对齐');
+  // 旧硬件快照的 expectedOn 还是点动保持时的 true，立即刷新，避免界面短暂显示「状态不一致」。
+  if (lastHwSnapshot) {
+    lastHwSnapshot = Object.assign({}, lastHwSnapshot, { expectedOn: fanExpectedOn() });
+    broadcastFanHardware(lastHwSnapshot);
+  }
   broadcastFanState(r.state);
-  if (r.wasOn) {
+  if (jogHold || r.wasOn) {
     sendToRenderer('worker-message', {
-      type: 'log', msg: '风机联动已从上一会话的开启态复位为自动待机，硬件状态由 1Hz 对账校准'
+      type: 'log', msg: jogHold
+        ? '新一轮采集：已清除点动保持并复位为自动待机，硬件已当场对齐'
+        : '风机联动已从上一会话的开启态复位为自动待机，硬件状态由 1Hz 对账校准'
     });
   }
 }
@@ -848,7 +863,10 @@ ipcMain.on('fan-set-mode', (e, mode) => {
 ipcMain.on('fan-test', (e, action) => {
   const result = fanController.test(action);
   // 点动是瞬时动作、不改变状态机 state；用 testHoldOn 标记豁免，避免对账把点动开的风机立刻停掉。
-  if (result && result.ok !== false) testHoldOn = (action === 'on');
+  // 强关闭锁下点动开：控制器已立即补发停机帧恢复闭锁（FAN_TEST_RESTORE），此时不能再置豁免，
+  // 否则对账会永久放行、界面的硬件期望值也与「强关」状态矛盾。
+  const restoringLock = action === 'on' && fanController.getState().mode === 'manual-off';
+  if (result && result.ok !== false) testHoldOn = (action === 'on') && !restoringLock;
   broadcastFanState(fanController.getState());
   if (e && e.reply) e.reply('fan-command', result);
 });
