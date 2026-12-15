@@ -616,16 +616,17 @@ function setConnState(next){
   $('stop').disabled  = !online && !busy;   // connecting 时 stop 可用（可取消）
   $('start').textContent = busy ? '连接中…' : '开始采集';
   $('start').classList.toggle('busy', busy);
-  // 两组风机按钮互斥：未采集只显示「强开 / 强关」，采集运行中只显示「自动」。
+  // 两组风机按钮互斥：未采集只显示「强开 / 强关」；「自动」按钮已按现场要求永久隐藏
+  // （自动模式是采集运行中的默认状态，无需手动切回——开始采集时 resetFanForNewSession()
+  // 已无条件复位为自动模式）。fanAuto 的 onclick/active 逻辑保留，日后恢复按钮零改动。
   // 挂在统一连接态上（status:true/false 驱动），比按钮点击更可靠：
   // 启动失败或 worker 意外退出会自动恢复，不会出现按钮一直藏起来。
-  // 开始采集时 resetFanForNewSession() 已无条件复位为自动模式，运行中无需强开/强关。
   // 「点动开 / 点动关」按钮已按现场要求隐藏（DOM 中注释掉），下面用存在性守卫，
   // 既避免 $('fanTestOn') 为 null 抛错中断后续初始化，也便于日后恢复按钮时零改动复用。
   const collecting = next !== 'idle';
   $('fanOn').hidden       = collecting;
   $('fanOff').hidden      = collecting;
-  $('fanAuto').hidden     = !collecting;
+  $('fanAuto').hidden     = true;   // 永久隐藏（原逻辑：!collecting）
   const testOnBtn = $('fanTestOn'), testOffBtn = $('fanTestOff');
   if (testOnBtn)  testOnBtn.hidden  = !collecting;
   if (testOffBtn) testOffBtn.hidden = !collecting;
@@ -735,6 +736,26 @@ if(api){
   }
   if(api.onConnConfig) api.onConnConfig(applyConnConfig);
   if(api.connGetConfig) api.connGetConfig().then(applyConnConfig).catch(function(){});
+  // 连接区任一参数变动即自动保存（防抖 400ms 写盘 ESD-CONFIG/connection-config.json），
+  // 不再依赖"开始采集"触发——填好 IP/端口等参数后哪怕直接关程序也不丢。
+  var _connSaveTimer = null;
+  function collectConnConfig(){
+    return { connType: $('connType').value,
+      tcpHost: $('tcpHost').value.trim(), tcpPort: +$('tcpPort').value,
+      port: $('port').value, baud: +$('baud').value,
+      slave: +$('slave').value, interval: +$('interval').value,
+      saveCsv: $('saveCsv').checked };
+  }
+  function queueConnSave(){
+    if(!api.connSetConfig) return;
+    if(_connSaveTimer) clearTimeout(_connSaveTimer);
+    _connSaveTimer = setTimeout(function(){ try{ api.connSetConfig(collectConnConfig()); }catch(e){} }, 400);
+  }
+  ['connType','tcpHost','tcpPort','port','baud','slave','interval','saveCsv'].forEach(function(id){
+    var el = $(id); if(!el) return;
+    el.addEventListener('change', queueConnSave);
+    if(el.tagName === 'INPUT' && el.type !== 'checkbox') el.addEventListener('input', queueConnSave);
+  });
   $('refresh').onclick=()=>api.listPorts();
   // 串口服务器 TCP 测试连接：连一次并读一帧传感器数值，验证 IP/端口/从站/接线是否真的通
   $('tcpTest').onclick=async ()=>{
