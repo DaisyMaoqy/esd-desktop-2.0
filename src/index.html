@@ -314,11 +314,11 @@
           <span class="hwstate hw-off" id="fanHwState" title="继电器 DO 口实际闭合状态（每秒读取）">硬件：--</span>
         </div>
         <div class="fanbar-acts">
-          <button class="btn ghost fanmode" id="fanAuto"  type="button">自动</button>
-          <button class="btn ghost fanmode" id="fanOn"    type="button">强开</button>
-          <button class="btn ghost fanmode" id="fanOff"   type="button">强关</button>
-          <button class="btn ghost" id="fanTestOn"  type="button">点动开</button>
-          <button class="btn ghost" id="fanTestOff" type="button">点动关</button>
+          <button class="btn ghost fanmode" id="fanAuto"    type="button" hidden>自动</button>
+          <button class="btn ghost fanmode" id="fanOn"      type="button">强开</button>
+          <button class="btn ghost fanmode" id="fanOff"     type="button">强关</button>
+          <button class="btn ghost" id="fanTestOn"  type="button" hidden>点动开</button>
+          <button class="btn ghost" id="fanTestOff" type="button" hidden>点动关</button>
         </div>
       </div>
     </div>
@@ -605,13 +605,16 @@ function setConnState(next){
   $('stop').disabled  = !online && !busy;   // connecting 时 stop 可用（可取消）
   $('start').textContent = busy ? '连接中…' : '开始采集';
   $('start').classList.toggle('busy', busy);
-  // 采集运行中只显示「自动 / 点动开 / 点动关」，停止后再显示「强开 / 强关」。
+  // 两组风机按钮互斥：未采集只显示「强开 / 强关」，采集运行中只显示「自动 / 点动开 / 点动关」。
   // 挂在统一连接态上（status:true/false 驱动），比按钮点击更可靠：
   // 启动失败或 worker 意外退出会自动恢复，不会出现按钮一直藏起来。
   // 开始采集时 resetFanForNewSession() 已无条件复位为自动模式，运行中无需强开/强关。
   const collecting = next !== 'idle';
-  $('fanOn').hidden  = collecting;
-  $('fanOff').hidden = collecting;
+  $('fanOn').hidden       = collecting;
+  $('fanOff').hidden      = collecting;
+  $('fanAuto').hidden     = !collecting;
+  $('fanTestOn').hidden   = !collecting;
+  $('fanTestOff').hidden  = !collecting;
   const dot = $('stDot');
   if(online){
     dot.className = 'dot on';                          // --ok
