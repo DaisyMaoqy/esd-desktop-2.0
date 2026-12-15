@@ -34,6 +34,10 @@ const MAIN_PHYS_W = 1358, MAIN_PHYS_H = 835, UI_BASE_W = 1087;
 const MAIN_ASPECT = MAIN_PHYS_W / MAIN_PHYS_H;
 const UI_BASE_H = UI_BASE_W / MAIN_ASPECT;   // 668.55 CSS px，与 1087×668 设计版面同宽高比
 const MIN_WORKAREA_RATIO = 0.8;
+// 「界面高度过于小」保护：内容区宽高比超过设计比例 ×1.2（≈1.95，如 21:9 带鱼屏 2.33）时，
+// 动态布局会把版面横向拉扁、纵向挤压，改回 1087×668 等比居中保留原比例。16:9(1.78)/16:10(1.6)/4:3(1.33) 均不受影响。
+const DESIGN_ASPECT = UI_BASE_W / UI_BASE_H;
+const MAX_DYNAMIC_ASPECT = DESIGN_ASPECT * 1.2;
 function mainMetrics() {
   const d = screen.getPrimaryDisplay();
   const scale = d.scaleFactor || 1;
@@ -68,6 +72,18 @@ function fitZoomToWindow(){
   if(!(cw > 0 && ch > 0)) return;
   const z = Math.min(cw / UI_BASE_W, ch / UI_BASE_H);
   if(z > 0){ mainZoom = z; win.webContents.setZoomFactor(z); }
+}
+
+// 双模式布局：常态/过扁窗口 = 1087×668 等比居中（跨工作区比例版式一致）；
+// 仅最大化/全屏且宽高比不过大时 = 无留边动态布局（连接栏自然摆列、两模块恒 1.1:1）。
+// 与 fitZoomToWindow 共用同一 zoom 公式，切换只是渲染层一次 class 变化，zoom 连续无跳变。
+function broadcastLayoutMode(){
+  if(!win || win.isDestroyed()) return;
+  const [cw, ch] = win.getContentSize();
+  const aspect = (cw > 0 && ch > 0) ? cw / ch : DESIGN_ASPECT;
+  const full = win.isMaximized() || win.isFullScreen();
+  const dynamic = full && aspect <= MAX_DYNAMIC_ASPECT;
+  win.webContents.send('layout-mode', { dynamic, full, aspect });
 }
 
 // 悬浮球「占比自适应」：与主窗保持设计时的相对比例（FLOAT_PHYS_W/MAIN_PHYS_W ≈ 14.7%），
@@ -635,6 +651,7 @@ function createWindow() {
   win.webContents.on('did-finish-load', () => {
     if (win && !win.isDestroyed()) {
       fitZoomToWindow();
+      broadcastLayoutMode();   // 初始化布局模式（加载完成后渲染层监听已就绪）
       win.webContents.send('alarm-config', alarmConfig);
       broadcastFanThresholdConfig();
     }
@@ -645,8 +662,12 @@ function createWindow() {
   // 方案 A：尺寸/最大化/全屏变化后重算 zoom，保持 1087×668 版面等比居中。
   // Windows 的 resize 事件可能早于 webContents 内容区更新，故按 60/300/900ms 多次重算
   // （fitZoomToWindow 幂等，重复调用无副作用）；渲染层 resize 也会触发 'ui-fit-zoom' 兜底。
+  // 同一批延迟里同步广播布局模式：isMaximized()/getContentSize() 在事件当下可能尚未就绪。
   const scheduleFitZoom = () => {
-    [60, 300, 900].forEach(ms => setTimeout(fitZoomToWindow, ms));
+    [60, 300, 900].forEach(ms => setTimeout(() => {
+      fitZoomToWindow();
+      broadcastLayoutMode();
+    }, ms));
   };
   ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']
     .forEach(ev => win.on(ev, scheduleFitZoom));
@@ -1065,6 +1086,7 @@ function onDisplayMetricsChanged(){
     // 最大化/全屏时不改窗口尺寸，只按新内容区重算 zoom（否则会把用户最大化状态强行拉回设计尺寸）。
     if(!maximized) win.setContentSize(m.dipW, m.dipH);
     fitZoomToWindow();
+    broadcastLayoutMode();   // 换显示器/改缩放后宽高比可能变，重判是否该回退等比版式
     // 换到更小的工作区时，只有窗口确实越界才重新居中，不打扰用户拖过的位置。
     if(!maximized){
       const b = win.getBounds(), wa = m.wa;

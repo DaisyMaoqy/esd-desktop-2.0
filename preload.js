@@ -77,5 +77,7 @@ contextBridge.exposeInMainWorld('esdApi', {
   onBeep: callback => ipcRenderer.on('alarm-beep', (e, info) => callback(info)),
   // 方案 A：主世界 resize 时回报真实 CSS 视口，主进程据此等比重算 zoom（见 main.js 'ui-fit-zoom'）。
   // 必须由主世界脚本调用：preload 隔离世界收不到窗口 resize 事件。
-  reportViewport: (iw, ih) => ipcRenderer.send('ui-fit-zoom', { iw, ih })
+  reportViewport: (iw, ih) => ipcRenderer.send('ui-fit-zoom', { iw, ih }),
+  // 双模式布局：主进程在最大化/全屏/宽高比变化时推送模式，渲染层据此切换 .screen 布局
+  onLayoutMode: callback => ipcRenderer.on('layout-mode', (e, mode) => callback(mode))
 });

@@ -23,6 +23,13 @@
      主进程按内容区等比重算 zoom，任何工作区宽高比下版面内部比例都不变。 */
   .screen{display:flex;flex-direction:column;width:1087px;height:668px;flex:none;
     padding:12px 16px 14px;position:relative;z-index:1;gap:10px}
+  /* 双模式：常态（含拖动放大未最大化）与「界面高度过于小」的过扁窗口保持上面的等比版式；
+     仅最大化/全屏且宽高比不过大时主进程推送 dynamic，版面填满视口无留边：
+     .conn 的 flex-wrap 自然摆列撑开，.main 的 1.1fr 1fr 按现有比例动态伸缩，
+     字号仍由主进程 zoom 等比放大（两套模式共用同一 zoom 公式，切换无跳变）。 */
+  body.dynamic .screen{width:100%;height:100%}
+  body.dynamic .chart-panel{height:clamp(140px,24.5vh,240px)}
+  body.dynamic .gauge-wrap{width:min(100%,161cqh)}
 
   /* 顶部标题栏 */
   .head{display:flex;align-items:center;justify-content:space-between;flex:none}
@@ -1117,6 +1124,15 @@ if(api){
     }, 60);
   });
   if(api.reportViewport) api.reportViewport(innerWidth, innerHeight);
+
+  // 双模式布局：主进程判定最大化/全屏且宽高比不过大时下发动态模式；过扁窗口回退等比版式。
+  // 切换后派发 resize，复用既有 chart.resize() 与 reportViewport() 收敛链路。
+  if(api.onLayoutMode) api.onLayoutMode(mode => {
+    const on = !!(mode && mode.dynamic);
+    if(document.body.classList.contains('dynamic') === on) return;
+    document.body.classList.toggle('dynamic', on);
+    window.dispatchEvent(new Event('resize'));
+  });
 
   api.listPorts();
 }else{
