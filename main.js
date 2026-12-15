@@ -144,6 +144,54 @@ function legacyRoot() {
   return app.isPackaged ? app.getPath('userData') : app.getAppPath();
 }
 
+// ---------- 传感器连接配置（ESD-CONFIG/connection-config.json） ----------
+// 顶部连接区（连接类型/服务器IP/端口/从站/轮询/CSV/串口/波特率）此前不保存，
+// 重启后全部回到界面默认值。现在「开始采集」时随本次使用的参数写盘，
+// 下次启动自动回显；广播 conn-config 供主界面回填与后续会话同步。
+const DEFAULT_CONN_CONFIG = {
+  connType: 'tcp', tcpHost: '192.168.1.233', tcpPort: 4001,
+  port: '', baud: 115200, slave: 1, interval: 1000, saveCsv: false
+};
+function connectionConfigPath() {
+  return path.join(dataRoot(), 'ESD-CONFIG', 'connection-config.json');
+}
+function normalizeConnConfig(src) {
+  const s = src && typeof src === 'object' ? src : {};
+  const cfg = { ...DEFAULT_CONN_CONFIG };
+  if (s.connType === 'serial' || s.connType === 'tcp') cfg.connType = s.connType;
+  if (typeof s.tcpHost === 'string' && s.tcpHost.trim()) cfg.tcpHost = s.tcpHost.trim();
+  if (Number.isFinite(s.tcpPort) && s.tcpPort >= 1 && s.tcpPort <= 65535) cfg.tcpPort = Math.round(s.tcpPort);
+  if (typeof s.port === 'string') cfg.port = s.port;
+  if (Number.isFinite(s.baud) && s.baud > 0) cfg.baud = Math.round(s.baud);
+  if (Number.isFinite(s.slave) && s.slave >= 1 && s.slave <= 15) cfg.slave = Math.round(s.slave);
+  if (Number.isFinite(s.interval) && s.interval >= 200) cfg.interval = Math.round(s.interval);
+  if (typeof s.saveCsv === 'boolean') cfg.saveCsv = s.saveCsv;
+  return cfg;
+}
+let connConfig = (function loadConnConfig() {
+  try {
+    const p = connectionConfigPath();
+    const legacy = path.join(legacyRoot(), 'ESD-CONFIG', 'connection-config.json');
+    const src = fs.existsSync(p) ? p : (fs.existsSync(legacy) ? legacy : null);
+    if (src) return normalizeConnConfig(JSON.parse(fs.readFileSync(src, 'utf8')));
+  } catch (e) {}
+  return { ...DEFAULT_CONN_CONFIG };
+})();
+function broadcastConnConfig() {
+  sendToRenderer('conn-config', connConfig);
+}
+function saveConnConfig(cfg) {
+  connConfig = normalizeConnConfig(cfg);
+  try {
+    const p = connectionConfigPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(connConfig, null, 2), 'utf8');
+  } catch (err) {
+    sendToRenderer('worker-message', { type: 'error', msg: '保存连接配置失败：' + err.message });
+  }
+  broadcastConnConfig();
+}
+
 // ---------- CSV 本地存储 ----------
 // 打包后放 %APPDATA%/<应用名>/ESD-CSV；开发时放项目根目录的 ESD-CSV。
 // 文件名带时间戳与毫秒，避免同一秒内多次启动重名。
@@ -757,6 +805,7 @@ function createWindow() {
       broadcastLayoutMode();   // 初始化布局模式（加载完成后渲染层监听已就绪）
       win.webContents.send('alarm-config', alarmConfig);
       broadcastFanThresholdConfig();
+      broadcastConnConfig();   // 回显上次保存的连接参数
     }
   });
   // P2-18：拦截 Ctrl+滚轮缩放，防止 zoom 被写进 Preferences 破坏双锁排版
@@ -991,6 +1040,9 @@ ipcMain.handle('sensor-tcp-test', (e, cfg) => probeSensorTcp(cfg));
 
 ipcMain.on('start采集', (e, cfg) => {
   if (cfg.saveCsv) openCsv(); else closeCsv();
+  // 连接参数随每次开始采集写盘，重启后界面自动回显（ESD-CONFIG/connection-config.json）。
+  // 模拟模式（cfg.mock）不保存，避免把演示参数写进真实连接配置。
+  if (!cfg.mock) { try { saveConnConfig(cfg); } catch (e2) {} }
   // 新会话一律复位到「自动 + 待机」，并修好上次停止采集留下的执行器/轮询/退出锁。
   resetFanForNewSession();
   let args;
@@ -1123,6 +1175,10 @@ ipcMain.handle('fan-relay-test', async (e, cfg) => {
     }, 50);
   });
 });
+
+// ---------- 传感器连接配置 IPC ----------
+ipcMain.on('conn-get-config', e => { if (e && e.reply) e.reply('conn-config', connConfig); });
+ipcMain.on('conn-set-config', (e, cfg) => { saveConnConfig(cfg); });
 
 // ---------- 报警配置 IPC ----------
 ipcMain.on('alarm-get-config', e => { if (e && e.reply) e.reply('alarm-config', alarmConfig); });

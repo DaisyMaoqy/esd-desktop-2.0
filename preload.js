@@ -65,6 +65,15 @@ contextBridge.exposeInMainWorld('esdApi', {
   // 测试连接：临时连一次目标 IP:端口，返回结果（invoke/handle 配对）
   fanRelayTest: cfg => ipcRenderer.invoke('fan-relay-test', cfg),
 
+  // 传感器连接配置（连接类型/IP/端口/从站/轮询/CSV/串口/波特率）：主进程持有真源
+  connGetConfig: () => new Promise(resolve => {
+    const handler = (e, cfg) => { ipcRenderer.removeListener('conn-config', handler); resolve(cfg); };
+    ipcRenderer.once('conn-config', handler);
+    ipcRenderer.send('conn-get-config');
+  }),
+  onConnConfig: callback => ipcRenderer.on('conn-config', (e, cfg) => callback(cfg)),
+  connSetConfig: cfg => ipcRenderer.send('conn-set-config', cfg),
+
   // 报警配置（蜂鸣开关 + 黄橙红阈值）：主进程持有真源
   getAlarmConfig: () => new Promise(resolve => {
     const handler = (e, cfg) => { ipcRenderer.removeListener('alarm-config', handler); resolve(cfg); };

@@ -719,6 +719,22 @@ if(api){
   }
   $('connType').addEventListener('change', applyConnType);
   applyConnType();
+  // 回显上次保存的连接配置（ESD-CONFIG/connection-config.json）：每次开始采集时写盘，
+  // 重启后自动填回；只回填合法字段，避免残缺旧配置覆盖界面默认值。
+  function applyConnConfig(c){
+    if(!c || typeof c !== 'object') return;
+    if(c.connType === 'serial' || c.connType === 'tcp') $('connType').value = c.connType;
+    if(typeof c.tcpHost === 'string' && c.tcpHost) $('tcpHost').value = c.tcpHost;
+    if(Number.isFinite(c.tcpPort) && c.tcpPort > 0) $('tcpPort').value = c.tcpPort;
+    if(typeof c.port === 'string' && c.port) $('port').value = c.port;
+    if(Number.isFinite(c.baud) && c.baud > 0) $('baud').value = String(c.baud);
+    if(Number.isFinite(c.slave) && c.slave >= 1 && c.slave <= 15) $('slave').value = c.slave;
+    if(Number.isFinite(c.interval) && c.interval >= 200) $('interval').value = c.interval;
+    if(typeof c.saveCsv === 'boolean') $('saveCsv').checked = c.saveCsv;
+    applyConnType();
+  }
+  if(api.onConnConfig) api.onConnConfig(applyConnConfig);
+  if(api.connGetConfig) api.connGetConfig().then(applyConnConfig).catch(function(){});
   $('refresh').onclick=()=>api.listPorts();
   // 串口服务器 TCP 测试连接：连一次并读一帧传感器数值，验证 IP/端口/从站/接线是否真的通
   $('tcpTest').onclick=async ()=>{
