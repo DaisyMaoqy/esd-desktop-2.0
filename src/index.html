@@ -328,8 +328,8 @@
           <button class="btn ghost fanmode" id="fanAuto"    type="button" hidden>自动</button>
           <button class="btn ghost fanmode" id="fanOn"      type="button">强开</button>
           <button class="btn ghost fanmode" id="fanOff"     type="button">强关</button>
-          <button class="btn ghost" id="fanTestOn"  type="button" hidden>点动开</button>
-          <button class="btn ghost" id="fanTestOff" type="button" hidden>点动关</button>
+          <!-- <button class="btn ghost" id="fanTestOn"  type="button" hidden>点动开</button>
+          <button class="btn ghost" id="fanTestOff" type="button" hidden>点动关</button> -->
         </div>
       </div>
     </div>
@@ -616,16 +616,19 @@ function setConnState(next){
   $('stop').disabled  = !online && !busy;   // connecting 时 stop 可用（可取消）
   $('start').textContent = busy ? '连接中…' : '开始采集';
   $('start').classList.toggle('busy', busy);
-  // 两组风机按钮互斥：未采集只显示「强开 / 强关」，采集运行中只显示「自动 / 点动开 / 点动关」。
+  // 两组风机按钮互斥：未采集只显示「强开 / 强关」，采集运行中只显示「自动」。
   // 挂在统一连接态上（status:true/false 驱动），比按钮点击更可靠：
   // 启动失败或 worker 意外退出会自动恢复，不会出现按钮一直藏起来。
   // 开始采集时 resetFanForNewSession() 已无条件复位为自动模式，运行中无需强开/强关。
+  // 「点动开 / 点动关」按钮已按现场要求隐藏（DOM 中注释掉），下面用存在性守卫，
+  // 既避免 $('fanTestOn') 为 null 抛错中断后续初始化，也便于日后恢复按钮时零改动复用。
   const collecting = next !== 'idle';
   $('fanOn').hidden       = collecting;
   $('fanOff').hidden      = collecting;
   $('fanAuto').hidden     = !collecting;
-  $('fanTestOn').hidden   = !collecting;
-  $('fanTestOff').hidden  = !collecting;
+  const testOnBtn = $('fanTestOn'), testOffBtn = $('fanTestOff');
+  if (testOnBtn)  testOnBtn.hidden  = !collecting;
+  if (testOffBtn) testOffBtn.hidden = !collecting;
   const dot = $('stDot');
   if(online){
     dot.className = 'dot on';                          // --ok
@@ -1057,7 +1060,7 @@ if(api){
     el.setAttribute('aria-label', '风机：' + (jog ? '点动试开中' : fanLabel(s)) + (s.reason ? '，' + s.reason : ''));
     const rr = $('fanReason');
     let reason = s.reason || '';
-    if(jog) reason = '点动试开中（风机保持开启，点「点动关」或切模式/停止采集恢复） · ' + reason;
+    if(jog) reason = '点动试开中（风机保持开启，切模式/停止采集恢复） · ' + reason;
     if(s.state==='FAULT'){
       const guide = FAULT_GUIDE[(s.alarm && s.alarm.type)] || '请切「强关」复位后重连';
       reason = reason + ' · ' + guide;                   // P2-5：FAULT 原因 + 恢复指引
@@ -1117,8 +1120,11 @@ if(api){
   $('fanAuto').onclick     = () => api.fanSetMode('auto');
   $('fanOn').onclick       = () => api.fanSetMode('manual-on');
   $('fanOff').onclick      = () => api.fanSetMode('manual-off');
-  $('fanTestOn').onclick   = () => api.fanTest('on');
-  $('fanTestOff').onclick  = () => api.fanTest('off');
+  // 点动按钮已隐藏，存在性守卫防止 null.onclick 抛错中断后续初始化
+  //（此处是顶层作用域，不能复用 setConnState 内的局部常量）。
+  const bindTestOn = $('fanTestOn'), bindTestOff = $('fanTestOff');
+  if (bindTestOn)  bindTestOn.onclick  = () => api.fanTest('on');
+  if (bindTestOff) bindTestOff.onclick = () => api.fanTest('off');
 
   // 方案 A 收敛保险：主世界把真实 CSS 视口回报主进程，等比重算 zoom。
   // 视口数据总是最新的，可覆盖主进程 resize 事件早于 webContents 内容区更新的时序差。
