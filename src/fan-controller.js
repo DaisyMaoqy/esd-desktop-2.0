@@ -326,8 +326,12 @@ class FanController {
       // auto：从手动状态回到自动时先安全复位，再由下一帧数据驱动。
       const wasOn = isOnState(this.state);
       this.onSince = null;
-      this._setState('OFF', '切换自动模式，等待判级');
-      if (wasOn) this._command('off', '切换自动模式，安全复位（模拟）', 'FAN_RESET');
+      // 自动模式是"由电压判级驱动"，没在采集就不会有数据帧，风机保持待机是预期行为；
+      // 把这一点写进原因，避免被误认为切换失败。
+      this._setState('OFF', this.sourceConnected
+        ? '切换自动模式，等待判级'
+        : '切换自动模式，等待采集数据（需先开始采集）');
+      if (wasOn) this._command('off', '切换自动模式，安全复位', 'FAN_RESET');
       this._emit('MODE_CHANGE', '控制模式：自动');
     }
     return this.getState();
@@ -413,6 +417,37 @@ class FanController {
     if (wasOn) this._command('off', '数据源超时安全停机', 'FAN_FAULT_STOP');
     this._emit('FAN_FAULT', this.alarm.message, { alarm: true });
     return true;
+  }
+
+  /**
+   * 新一轮采集的会话复位：无条件回到「自动模式 + 待机」，清掉上一会话
+   * 残留的手动闭锁、故障闭锁、点动记录、数据源超时定时器与退出锁。
+   *
+   * 有意不发任何硬件帧：硬件触点是否真的停机，由主进程 1Hz 读 DO 的
+   * 对账闭环（期望停机但 DO 闭合 → 自动补停）负责；若在此直接发帧，
+   * TCP 尚未就绪时 _command 重试失败会把新会话开局就推进 FAULT。
+   *
+   * @returns {{state:object, wasOn:boolean}} wasOn 表示复位前是否处于开启态
+   */
+  resetForNewSession() {
+    if (this._timer != null) {
+      this._clearTimeoutFn(this._timer);
+      this._timer = null;
+    }
+    const wasOn = isOnState(this.state);
+    this.mode = 'auto';
+    this.state = 'OFF';
+    this.reason = '新一轮采集：自动模式待机';
+    this.since = this.now();
+    this.pendingSince = null;
+    this.onSince = null;
+    this.disconnectedSince = null;
+    this.sourceConnected = false;
+    this.alarm = null;
+    this.lastTest = null;
+    this.shutdownDone = false;
+    this._emit('SESSION_RESET', '新一轮采集：风机联动已复位为自动模式');
+    return { state: this.getState(), wasOn: wasOn };
   }
 
   /**

@@ -343,6 +343,30 @@ function stopFanSafely() {
   }
 }
 
+/**
+ * 开始采集 = 新的一次联动会话，先做会话级复位（不管上一会话风机处于什么状态）：
+ *   清 testHoldOn / 对账冷却 → 重建被 destroy 的执行器 → 状态机复位到
+ *   auto + OFF（清 FAULT 闭锁、退出锁）→ 重启 1Hz 读 DO 对账 → 广播状态。
+ * 状态机自身不发停机帧，硬件若仍闭合由对账自动补停，避免 TCP 未就绪时误进 FAULT。
+ */
+function resetFanForNewSession() {
+  clearTestHold();
+  lastReconcileStopAt = 0;
+  if (fanController.shutdownDone) {
+    // 上次「停止采集」已 destroy 执行器；重建并挂回状态机，否则新会话控制指令无处可发。
+    fanTransport = createFanTransport(fanRelayConfig);
+    fanController.transport = fanTransport;
+  }
+  const r = fanController.resetForNewSession();
+  if (hwPollTimer == null) startHardwarePolling();   // 上次停止已终止轮询链，重新起链
+  broadcastFanState(r.state);
+  if (r.wasOn) {
+    sendToRenderer('worker-message', {
+      type: 'log', msg: '风机联动已从上一会话的开启态复位为自动待机，硬件状态由 1Hz 对账校准'
+    });
+  }
+}
+
 // 运行期应用继电器配置：先安全停机（避免换连接时风机失控）→ 换执行器 → 写盘 → 广播。
 function applyFanRelayConfig(cfg) {
   fanRelayConfig = normalizeFanRelayConfig(cfg);
@@ -745,6 +769,8 @@ ipcMain.handle('sensor-tcp-test', (e, cfg) => probeSensorTcp(cfg));
 
 ipcMain.on('start采集', (e, cfg) => {
   if (cfg.saveCsv) openCsv(); else closeCsv();
+  // 新会话一律复位到「自动 + 待机」，并修好上次停止采集留下的执行器/轮询/退出锁。
+  resetFanForNewSession();
   let args;
   if (cfg.mock) {
     args = ['--mock'];
@@ -770,7 +796,16 @@ ipcMain.on('stop采集', () => {
 
 // ---------- 风机联动 IPC ----------
 ipcMain.on('fan-set-mode', (e, mode) => {
-  broadcastFanState(fanController.setMode(mode));
+  clearTestHold();   // 切模式后不再豁免点动，允许对账纠正遗留闭合
+  const prev = fanController.getState();
+  const st = fanController.setMode(mode);
+  // 切回自动且来源不是开启态时，setMode 按设计不发帧（强关/故障/待机都认为已停）。
+  // 这里尽力补一帧停机让硬件当场对齐，避免「强开→强关→自动」连切后残留闭合
+  // 只能等下一拍对账，观感上像"切换失败"。失败不影响状态机与界面。
+  if (mode === 'auto' && st.state === 'OFF' && ON_STATES.indexOf(prev.state) < 0) {
+    alignFanHardwareSafe('切回自动模式，硬件安全对齐');
+  }
+  broadcastFanState(st);
 });
 ipcMain.on('fan-test', (e, action) => {
   const result = fanController.test(action);
