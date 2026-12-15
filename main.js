@@ -411,7 +411,8 @@ const fanController = new FanController({
   rules: esdRules,
   config: {
     startV: 1500, stopV: 1200, tOnMs: 800, tOffMs: 3000,
-    tMaxRunMs: 60000, tDataTimeoutMs: 5000, cmdRetry: 3
+    tMaxRunMs: 60000, tDataTimeoutMs: 5000, cmdRetry: 3,
+    faultRecoverMs: 8000
   },
   transport: fanTransport,
   // 点动保持的语义是「点一下保持开、状态机 state 仍是 OFF」，仅在 OFF 时才有意义。
@@ -424,6 +425,11 @@ const fanController = new FanController({
     if (testHoldOn && state.state !== 'OFF' && state.state !== 'START_PENDING') {
       clearTestHold();
       refreshHwExpected();
+    }
+    // 待机期间继电器 TCP 常被串口服务器空闲断开；进入启动确认期即预热重连，
+    // 利用 tOnMs 确认窗口让链路就绪，避免确认期满发启动帧时「连接未就绪」误进 FAULT。
+    if (state.state === 'START_PENDING' && fanTransport && typeof fanTransport.warmUp === 'function') {
+      fanTransport.warmUp();
     }
     broadcastFanState(state);
   },

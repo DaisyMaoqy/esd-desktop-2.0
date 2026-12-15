@@ -38,7 +38,11 @@ const DEFAULT_CONFIG = Object.freeze({
   tOffMs: 3000,
   tMaxRunMs: 60000,
   tDataTimeoutMs: 5000,
-  cmdRetry: 3
+  cmdRetry: 3,
+  // 指令失败型 FAULT（COMMAND_FAILED）的自动恢复冷却：数据源在线且距故障超过此时长后，
+  // 状态机自行解除闭锁、回到待机重新参与判级，避免继电器瞬时断链导致联动永久失效。
+  // 继电器 TCP 断链后 5s 自动重连，8s 留足重连窗口。数据源超时型 FAULT 不受此影响。
+  faultRecoverMs: 8000
 });
 
 /**

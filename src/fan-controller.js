@@ -224,6 +224,21 @@ class FanController {
     const red = this.lastLevel === 3 || this.rules.shouldStart(this.lastAbsVolt, this.config);
     const low = this.rules.shouldStop(this.lastAbsVolt, this.config);
 
+    // 指令失败型 FAULT 自愈：继电器瞬时断链（待机空闲被串口服务器踢掉等）会让启动/停止帧
+    // 发送失败而进 FAULT，但传感器数据源始终在线，旧逻辑只在 onSourceStatus(false→true) 时
+    // 解除 FAULT，导致永久闭锁——表现为「待机一会后重新触发联动失败」。
+    // 这里：数据源在线 + 距故障已过冷却期 + alarm 是 COMMAND_FAILED 时，自动解除闭锁回待机，
+    // 让后续数据帧重新驱动判级。数据源超时型 FAULT（DATA_TIMEOUT）因 sourceConnected=false 不会误伤。
+    if (this.state === 'FAULT' && this.sourceConnected && this.alarm &&
+        this.alarm.type === 'COMMAND_FAILED') {
+      const recoveredAt = this.since + (Number(this.config.faultRecoverMs) || 8000);
+      if (now >= recoveredAt) {
+        this.alarm = null;
+        this._setState('OFF', '风机通信恢复，故障闭锁自动解除，重新等待判级');
+        this._emit('FAULT_CLEARED', '风机指令通信恢复，故障自动解除，联动继续');
+      }
+    }
+
     // 手动强制关闭闭锁自动逻辑；故障态也闭锁自动逻辑。
     if (this.mode === 'manual-off' || this.state === 'FAULT') return this.getState();
     // 手动强制开启：保持开启，不参与自动判级。

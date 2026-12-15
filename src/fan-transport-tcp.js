@@ -393,6 +393,17 @@ class TcpFanTransport {
   turnOff(reason) { return this._submit('OFF', reason); }
 
   /**
+   * 预热连接：联动进入启动确认期（START_PENDING）时提前建连/重连，
+   * 利用 tOnMs 确认窗口让链路在发启动帧前就绪。
+   * 待机期间继电器 TCP 常被串口服务器空闲断开；若等到确认期满才发帧，
+   * _ensureSocket 刚发起异步连接会在同一瞬间返回「连接未就绪」→ 误进 FAULT。
+   * 已连接/正在连接时本方法无副作用。
+   */
+  warmUp() {
+    try { this._ensureSocket(); } catch (e) {}
+  }
+
+  /**
    * 读取 DO 硬件真实状态（功能码 01）。异步回调 cb(result)。
    * result = { ok, mask, do1..do4, at, error }。
    * 同一时刻只允许一个在途读请求；连接未就绪或超时返回 ok:false。
