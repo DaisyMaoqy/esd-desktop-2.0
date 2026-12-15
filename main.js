@@ -32,6 +32,7 @@ let expectedExit = false;
 // zoom 随 dipW 同比缩放，CSS 视口宽度仍恒定 UI_BASE_W，布局比例不变、小屏不被裁切。
 const MAIN_PHYS_W = 1358, MAIN_PHYS_H = 835, UI_BASE_W = 1087;
 const MAIN_ASPECT = MAIN_PHYS_W / MAIN_PHYS_H;
+const UI_BASE_H = UI_BASE_W / MAIN_ASPECT;   // 668.55 CSS px，与 1087×668 设计版面同宽高比
 const MIN_WORKAREA_RATIO = 0.8;
 function mainMetrics() {
   const d = screen.getPrimaryDisplay();
@@ -54,6 +55,19 @@ function mainMetrics() {
     x: wa.x + Math.round((wa.width - (dipW + frameW)) / 2),
     y: wa.y + Math.round((wa.height - (dipH + frameH)) / 2)
   };
+}
+
+// 方案 A：窗口允许最大化/拖动后，把设计版面(1087×668 CSS px)等比缩放到「刚好填满内容区」。
+// zoom = min(内容宽/UI_BASE_W, 内容高/UI_BASE_H)，CSS 视口宽高必 ≥ 版面宽高，.screen 由 body 居中；
+// 设计尺寸下两个比值相等，与 mainMetrics().zoom 完全一致，最大化/还原切换时 zoom 连续无跳变。
+// 宽高比与屏幕不符时只多出左右或上下深色留边，版面内部比例在任何工作区比例下都不变。
+let mainZoom = 1;
+function fitZoomToWindow(){
+  if(!win || win.isDestroyed()) return;
+  const [cw, ch] = win.getContentSize();
+  if(!(cw > 0 && ch > 0)) return;
+  const z = Math.min(cw / UI_BASE_W, ch / UI_BASE_H);
+  if(z > 0){ mainZoom = z; win.webContents.setZoomFactor(z); }
 }
 
 // 悬浮球「占比自适应」：与主窗保持设计时的相对比例（FLOAT_PHYS_W/MAIN_PHYS_W ≈ 14.7%），
@@ -597,12 +611,13 @@ function createWindow() {
   // 旧方案按 scale 反算锁死物理尺寸，150% 下 CSS 视口缩水到约 905x558 导致排版错乱；
   // 只固定 CSS 视口(DIP)则 200% 下窗口物理膨胀到 2176x1336 超出屏幕被裁切。本版双锁解决。
   const m = mainMetrics();
-  const { dipW, dipH, zoom } = m;
+  const { dipW, dipH } = m;
   win = new BrowserWindow({
     x: m.x, y: m.y,
     width: dipW,
     height: dipH,
-    resizable: false,
+    resizable: true,
+    maximizable: true,
     title: '静电传感器实时监测工具 2.0',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -613,13 +628,13 @@ function createWindow() {
   });
   win.setContentSize(dipW, dipH);
   win.removeMenu();   // 隐藏 Windows 默认菜单栏（File/Edit/View…），界面不需要
-  win.webContents.setZoomFactor(zoom);
+  fitZoomToWindow();
   win.loadFile(path.join(__dirname, 'src', 'index.html'));
   // 某些 Electron 版本在 loadFile 时会重置 zoom，加载完成后再确保一次。
-  // 参照 esd-multimon：每次加载用当前显示器指标动态重算，避免 Chromium 按来源记住上次缩放比例。
+  // 参照 esd-multimon：每次加载按当前窗口内容区动态重算，避免 Chromium 按来源记住上次缩放比例。
   win.webContents.on('did-finish-load', () => {
     if (win && !win.isDestroyed()) {
-      win.webContents.setZoomFactor(mainMetrics().zoom);
+      fitZoomToWindow();
       win.webContents.send('alarm-config', alarmConfig);
       broadcastFanThresholdConfig();
     }
@@ -627,6 +642,14 @@ function createWindow() {
   // P2-18：拦截 Ctrl+滚轮缩放，防止 zoom 被写进 Preferences 破坏双锁排版
   // （body 无滚动需求，拦截不影响任何功能）。
   win.webContents.on('mouse-wheel', (e) => { e.preventDefault(); });
+  // 方案 A：尺寸/最大化/全屏变化后重算 zoom，保持 1087×668 版面等比居中。
+  // Windows 的 resize 事件可能早于 webContents 内容区更新，故按 60/300/900ms 多次重算
+  // （fitZoomToWindow 幂等，重复调用无副作用）；渲染层 resize 也会触发 'ui-fit-zoom' 兜底。
+  const scheduleFitZoom = () => {
+    [60, 300, 900].forEach(ms => setTimeout(fitZoomToWindow, ms));
+  };
+  ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']
+    .forEach(ev => win.on(ev, scheduleFitZoom));
   // 像微信：点“×”只隐藏主窗口，程序与悬浮球继续在后台运行；
   // 只有从悬浮球右键“退出”才走真正关闭流程（quitting=true 时放行）。
   win.on('close', e => {
@@ -815,6 +838,14 @@ function startWorker(args) {
 }
 
 // ---------- IPC ----------
+// 方案 A 收敛保险：渲染层 resize 时通知主进程按「当前内容区绝对尺寸」重算 zoom。
+// 直接用 fitZoomToWindow()（幂等），不用「当前 zoom × 视口比值」增量式公式：
+// setZoomFactor 后渲染层视口更新有延迟，连续 resize 会被重复乘系数导致 zoom 发散。
+ipcMain.on('ui-fit-zoom', () => {
+  if(!win || win.isDestroyed()) return;
+  fitZoomToWindow();
+});
+
 ipcMain.on('list-ports', () => {
   // 列举串口用一个短命子进程，结果一次性回传
   const workerPath = path.join(__dirname, 'src', 'serial-worker.js');
@@ -1030,12 +1061,16 @@ function onDisplayMetricsChanged(){
   // 主窗（P2-17）：与 createWindow 共用 mainMetrics()，含工作区 fit 兜底后重算
   const m = mainMetrics();
   if(win && !win.isDestroyed()){
-    win.setContentSize(m.dipW, m.dipH);
-    win.webContents.setZoomFactor(m.zoom);
+    const maximized = win.isMaximized() || win.isFullScreen();
+    // 最大化/全屏时不改窗口尺寸，只按新内容区重算 zoom（否则会把用户最大化状态强行拉回设计尺寸）。
+    if(!maximized) win.setContentSize(m.dipW, m.dipH);
+    fitZoomToWindow();
     // 换到更小的工作区时，只有窗口确实越界才重新居中，不打扰用户拖过的位置。
-    const b = win.getBounds(), wa = m.wa;
-    if(b.x < wa.x || b.y < wa.y || b.x + b.width > wa.x + wa.width || b.y + b.height > wa.y + wa.height){
-      win.setPosition(m.x, m.y);
+    if(!maximized){
+      const b = win.getBounds(), wa = m.wa;
+      if(b.x < wa.x || b.y < wa.y || b.x + b.width > wa.x + wa.width || b.y + b.height > wa.y + wa.height){
+        win.setPosition(m.x, m.y);
+      }
     }
   }
   // 悬浮球（P1-5）

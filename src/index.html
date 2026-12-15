@@ -15,10 +15,14 @@
   }
   *{box-sizing:border-box;margin:0;padding:0}
   body{background:var(--bg);color:var(--txt);font-family:"Microsoft YaHei","Segoe UI",sans-serif;
-       height:100vh;overflow:hidden;position:relative}
+       height:100vh;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center}
   body::before{content:"";position:absolute;inset:0;pointer-events:none;
     background:radial-gradient(ellipse at 50% 0%,rgba(0,90,180,.18),transparent 60%)}
-  .screen{display:flex;flex-direction:column;height:100vh;padding:12px 16px 14px;position:relative;z-index:1;gap:10px}
+  audio{display:none}
+  /* 方案 A：版面固定 1087×668 CSS px 并由 body 居中；窗口最大化/拖大后只多出深色留边，
+     主进程按内容区等比重算 zoom，任何工作区宽高比下版面内部比例都不变。 */
+  .screen{display:flex;flex-direction:column;width:1087px;height:668px;flex:none;
+    padding:12px 16px 14px;position:relative;z-index:1;gap:10px}
 
   /* 顶部标题栏 */
   .head{display:flex;align-items:center;justify-content:space-between;flex:none}
@@ -33,7 +37,7 @@
   .conn{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--panel);
     border:1px solid var(--panel-line);border-radius:6px;padding:8px 14px;flex:none}
   /* P1-1/P2-9 瞬时提示 toast：顶部居中悬浮浮层不占布局，淡入淡出，可见 6s + 最近 3 条可回看 */
-  .notice{position:fixed;top:16px;left:50%;z-index:60;
+  .notice{position:absolute;top:16px;left:50%;z-index:60;
     display:flex;align-items:center;gap:8px;flex-wrap:wrap;
     max-width:min(680px,92%);padding:8px 14px;border:1px solid rgba(255,98,115,.55);border-radius:8px;
     background:rgba(74,14,28,.94);color:#ffd7dd;font-size:12px;
@@ -1102,6 +1106,17 @@ if(api){
   $('fanOff').onclick      = () => api.fanSetMode('manual-off');
   $('fanTestOn').onclick   = () => api.fanTest('on');
   $('fanTestOff').onclick  = () => api.fanTest('off');
+
+  // 方案 A 收敛保险：主世界把真实 CSS 视口回报主进程，等比重算 zoom。
+  // 视口数据总是最新的，可覆盖主进程 resize 事件早于 webContents 内容区更新的时序差。
+  let fitZoomTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(fitZoomTimer);
+    fitZoomTimer = setTimeout(() => {
+      if(api.reportViewport) api.reportViewport(innerWidth, innerHeight);
+    }, 60);
+  });
+  if(api.reportViewport) api.reportViewport(innerWidth, innerHeight);
 
   api.listPorts();
 }else{
