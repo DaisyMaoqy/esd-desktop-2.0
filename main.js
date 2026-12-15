@@ -39,30 +39,33 @@ function recomputeFloatMetrics(){
   floatZoom = floatDipW / FLOAT_PHYS_W;
 }
 
-// 主窗「双锁」：物理内容区恒定 MAIN_PHYS_W×MAIN_PHYS_H，CSS 视口恒定 UI_BASE_W。
-// 参照 esd-multimon 的 mainMetrics() 补一层工作区 fit 兜底：小屏/高缩放下算出的 DIP
-// 放不进工作区时等比收缩，zoom 随 dipW 同比缩放（CSS 视口宽度仍恒定），避免窗口被裁切。
-// 1920×1080 等常规屏 fit 恒为 1，与原有行为逐字节一致。
+// 主窗「占比自适应」：目标宽 = max(设计物理尺寸反算的 DIP, 工作区宽 × MIN_WORKAREA_RATIO)，
+// 高按 MAIN_PHYS_W:MAIN_PHYS_H 推算，再等比收进工作区（沿用 esd-multimon 的 fit 兜底）。
+// 屏幕越大窗口越大、占工作区宽稳定 80%；同一物理屏不同缩放档位收敛到同一物理尺寸。
+// zoom 随 dipW 同比缩放，CSS 视口宽度仍恒定 UI_BASE_W，布局比例不变、小屏不被裁切。
 const MAIN_PHYS_W = 1358, MAIN_PHYS_H = 835, UI_BASE_W = 1087;
+const MAIN_ASPECT = MAIN_PHYS_W / MAIN_PHYS_H;
+const MIN_WORKAREA_RATIO = 0.8;
 function mainMetrics() {
   const d = screen.getPrimaryDisplay();
   const scale = d.scaleFactor || 1;
   const wa = d.workArea;
-  let dipW = Math.round(MAIN_PHYS_W / scale);
-  let dipH = Math.round(MAIN_PHYS_H / scale);
-  // 窗口边框/标题栏实测约 6/29 DIP（100% 时），按 scale 反算；留作 fit 余量。
+  const targetW = Math.max(Math.round(MAIN_PHYS_W / scale), Math.round(wa.width * MIN_WORKAREA_RATIO));
+  const targetH = Math.round(targetW / MAIN_ASPECT);
+  // 外框余量（DIP）：边框/标题栏实测约 6/29（100% 时，按 scale 反算）；
+  // 另有 removeMenu() 把菜单栏空间还给内容区、使 content 比构造 height 多出的固定 20 DIP。
+  // 不把这两段算进 fit 与居中坐标，窗口放大到工作区 80% 后外框会顶出工作区被任务栏遮挡。
   const frameW = Math.max(2, Math.round(6 / scale));
-  const frameH = Math.max(2, Math.round(29 / scale));
-  const fit = Math.min(1, (wa.width - frameW) / dipW, (wa.height - frameH) / dipH);
-  if (fit < 1) {
-    dipW = Math.max(320, Math.round(dipW * fit));
-    dipH = Math.max(240, Math.round(dipH * fit));
-  }
+  const frameH = Math.max(2, Math.round(29 / scale)) + 20;
+  const fit = Math.min(1, (wa.width - frameW) / targetW, (wa.height - frameH) / targetH);
+  const dipW = Math.max(320, Math.round(targetW * fit));
+  const dipH = Math.max(240, Math.round(targetH * fit));
   return {
     scale, wa, dipW, dipH,
     zoom: dipW / UI_BASE_W,
-    x: wa.x + Math.round((wa.width - dipW) / 2),
-    y: wa.y + Math.round((wa.height - dipH) / 2)
+    // x/y 是窗口外框左上角，按外框尺寸居中，保证 bounds 完整落在工作区内
+    x: wa.x + Math.round((wa.width - (dipW + frameW)) / 2),
+    y: wa.y + Math.round((wa.height - (dipH + frameH)) / 2)
   };
 }
 
