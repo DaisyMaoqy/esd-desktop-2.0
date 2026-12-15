@@ -59,6 +59,11 @@ class FanController {
     this.lastEvent = null;
     this.lastTest = null;
     this.alarm = null;
+    // 手动指令待重发：手动强开/强关/点动不受数据帧驱动，链路瞬断时软失败后
+    // 不能像自动联动那样靠下一帧重试。这里暂存待发指令，由主进程 1Hz 轮询
+    // 在链路恢复后调 retryPendingManual() 原样补发，避免「界面强开但指令没发出、
+    // 硬件仍停」的矛盾状态。格式：{action, reason, eventType, at}
+    this.pendingManual = null;
     this.shutdownDone = false;
   }
 
@@ -92,6 +97,7 @@ class FanController {
       lastCommand: this.lastCommand ? Object.assign({}, this.lastCommand) : null,
       lastEvent: this.lastEvent ? Object.assign({}, this.lastEvent) : null,
       lastTest: this.lastTest ? Object.assign({}, this.lastTest) : null,
+      pendingManual: this.pendingManual ? Object.assign({}, this.pendingManual) : null,
       alarm: this.alarm ? Object.assign({}, this.alarm) : null
     };
   }
@@ -205,6 +211,54 @@ class FanController {
     }
     this._emit(eventType || (action === 'on' ? 'FAN_START' : 'FAN_STOP'), reason || '');
     return result;
+  }
+
+  /**
+   * 手动指令（强开/强关/点动）专用发送：链路瞬断时软失败，暂存待发指令待重发，
+   * 不进 FAULT。手动操作不由数据帧驱动，没有「下一帧重试」的机会，因此由
+   * 主进程 1Hz 轮询调用 retryPendingManual() 在链路恢复后补发。
+   * @returns {{ok:boolean, deferred?:boolean}}
+   */
+  _manualCommand(action, reason, eventType) {
+    const r = this._command(action, reason, eventType, { retryOnLoss: true });
+    if (r && r.deferred === true) {
+      this.pendingManual = {
+        action: action,
+        reason: reason || '',
+        eventType: eventType || (action === 'on' ? 'FAN_START' : 'FAN_STOP'),
+        at: this._stamp(),
+        ts: this.now()
+      };
+      this._emit('FAN_CMD_DEFERRED',
+        '风机链路重连中，' + (action === 'on' ? '启动' : '停止') + '指令待链路恢复后自动补发');
+    } else if (r && r.ok !== false) {
+      // 指令已成功送达，清掉可能残留的旧待发指令（新的手动操作取代旧意图）。
+      this.pendingManual = null;
+    }
+    return r;
+  }
+
+  /**
+   * 补发暂存的手动指令：链路恢复（isReady）后由主进程 1Hz 轮询驱动。
+   * 只有手动模式才补发；若期间用户已切回自动或重发仍失败，保持待发等下一次。
+   * @returns {{ok:boolean}|null} null 表示无待发指令或链路仍未就绪
+   */
+  retryPendingManual() {
+    const p = this.pendingManual;
+    if (!p) return null;
+    // 切回自动后不再补发手动意图（auto 分支已清 pendingManual，这里再兜一层）。
+    if (this.mode === 'auto') { this.pendingManual = null; return null; }
+    if (this.transport && typeof this.transport.isReady === 'function') {
+      try { if (!this.transport.isReady()) return null; } catch (e) { return null; }
+    }
+    // 链路就绪：用普通 _command 重发（此时有 isReady 保证，不会再次 deferred）。
+    const r = this._command(p.action, p.reason, p.eventType);
+    if (r && r.ok !== false) {
+      this.pendingManual = null;
+      this._emit('FAN_MANUAL_RETRY_OK',
+        '风机链路已恢复，暂存的' + (p.action === 'on' ? '启动' : '停止') + '指令补发成功');
+    }
+    return r;
   }
 
   /**
@@ -375,10 +429,14 @@ class FanController {
     if (mode === 'manual-off') {
       const wasOn = isOnState(this.state);
       this._setState('MANUAL_OFF', '强制关闭（手动闭锁）');
-      if (wasOn || this.state === 'MANUAL_ON') {
-        this._command('off', '手动强制关闭', 'FAN_MANUAL_OFF');
-      }
       this.alarm = null;
+      if (wasOn || this.state === 'MANUAL_ON') {
+        // retryOnLoss：链路未就绪时软失败，不进 FAULT；暂存停机指令，链路恢复后补发。
+        // 强电安全优先：MANUAL_OFF 必须确保停机帧最终发出，不能因瞬断而丢失。
+        this._manualCommand('off', '手动强制关闭', 'FAN_MANUAL_OFF');
+      } else {
+        this.pendingManual = null;
+      }
       this._emit('MODE_CHANGE', '控制模式：强制关闭（闭锁自动逻辑）');
     } else if (mode === 'manual-on') {
       if (this.state === 'FAULT') {
@@ -386,7 +444,9 @@ class FanController {
       } else {
         this.onSince = now;
         this._setState('MANUAL_ON', '强制开启（手动）');
-        this._command('on', '手动强制开启', 'FAN_MANUAL_ON');
+        // retryOnLoss：链路瞬断时软失败，暂存开机指令待重发，避免界面显示强开、
+        // 风机却没启动的矛盾（用户截图「强开但硬件已停止」的根因）。
+        this._manualCommand('on', '手动强制开启', 'FAN_MANUAL_ON');
       }
       this._emit('MODE_CHANGE', '控制模式：强制开启');
     } else {
@@ -398,6 +458,7 @@ class FanController {
       this._setState('OFF', this.sourceConnected
         ? '切换自动模式，等待判级'
         : '切换自动模式，等待采集数据（需先开始采集）');
+      this.pendingManual = null;   // 切回自动后不再补发任何手动指令
       if (wasOn) this._command('off', '切换自动模式，安全复位', 'FAN_RESET');
       this._emit('MODE_CHANGE', '控制模式：自动');
     }
@@ -411,12 +472,16 @@ class FanController {
   test(action) {
     if (action !== 'on' && action !== 'off') return { ok: false, simulated: true, error: '无效的点动动作' };
     const reason = action === 'on' ? '点动测试开启' : '点动测试关闭';
+    // retryOnLoss：链路瞬断时软失败返回，不误进 FAULT。点动是瞬时试机动作，
+    // 不像手动强开那样暂存补发（补发需要主进程 testHoldOn 豁免配合，易引入
+    // 对账误停）；没生效时界面如实显示 ok:false，用户再点一次即可。
     const result = this._command(action, reason,
-      action === 'on' ? 'FAN_TEST_ON' : 'FAN_TEST_OFF');
+      action === 'on' ? 'FAN_TEST_ON' : 'FAN_TEST_OFF', { retryOnLoss: true });
     this.lastTest = {
       action: action,
       at: this._stamp(),
       ok: !!(result && result.ok !== false),
+      deferred: !!(result && result.deferred === true),
       simulated: !!(result && result.simulated)
     };
     // 强关模式下也允许点动开临时试机（现场试接线）：这里不补发恢复帧，
@@ -442,7 +507,7 @@ class FanController {
         this.alarm = null;
         if (this.mode === 'manual-on') {
           this._setState('MANUAL_ON', '数据源恢复，手动强制开启');
-          this._command('on', '数据源恢复后强制开启', 'FAN_MANUAL_ON');
+          this._manualCommand('on', '数据源恢复后强制开启', 'FAN_MANUAL_ON');
         } else if (this.mode === 'manual-off') {
           this._setState('MANUAL_OFF', '数据源恢复，保持手动闭锁');
         } else {
@@ -511,6 +576,7 @@ class FanController {
     this.sourceConnected = false;
     this.alarm = null;
     this.lastTest = null;
+    this.pendingManual = null;   // 新会话不补发上一会话的手动指令
     this.shutdownDone = false;
     this._emit('SESSION_RESET', '新一轮采集：风机联动已复位为自动模式');
     return { state: this.getState(), wasOn: wasOn };
@@ -527,6 +593,7 @@ class FanController {
     }
     this.sourceConnected = false;
     this.pendingSince = null;
+    this.pendingManual = null;   // 退出不再补发手动指令
     const result = this._command('off', '程序退出安全位', 'FAN_SHUTDOWN');
     this.onSince = null;
     this._setState('OFF', '已停机（退出安全位）');

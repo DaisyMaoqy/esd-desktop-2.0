@@ -546,6 +546,17 @@ function fanExpectedOn() {
   return ON_STATES.indexOf(s.state) >= 0;
 }
 
+/**
+ * 手动指令待重发期间，软件 state 已切到强开/强关，但指令还在等继电器 TCP 重连，
+ * 硬件 DO1 尚未反映新意图——这是已知暂态，不是真正的软硬件脱节。
+ * 若照常判 mismatch 会弹「期望开机但风机实际已停」的误导性红色告警（用户截图场景）。
+ * 这里标记豁免，改由界面显示「指令重发中」，待 1Hz 轮询补发成功后自动消除。
+ */
+function manualPending() {
+  const s = fanController.getState();
+  return !!(s && s.pendingManual);
+}
+
 /** 广播硬件状态给主界面和悬浮球。 */
 function broadcastFanHardware(hw) {
   lastHwSnapshot = hw;
@@ -557,8 +568,10 @@ function broadcastFanHardware(hw) {
  *  避免界面在下一拍轮询前短暂显示「状态不一致」。 */
 function refreshHwExpected() {
   if (!lastHwSnapshot) return;
-  const hw = Object.assign({}, lastHwSnapshot, { expectedOn: fanExpectedOn() });
-  hw.mismatch = hw.ok && !hw.stale && (!!hw.do1 !== !!hw.expectedOn);
+  const pending = manualPending();
+  const hw = Object.assign({}, lastHwSnapshot, { expectedOn: fanExpectedOn(), pendingManual: pending });
+  // 待重发期间豁免 mismatch（指令在途，非真正脱节），避免出现误导性的红色状态不一致告警。
+  hw.mismatch = !pending && hw.ok && !hw.stale && (!!hw.do1 !== !!hw.expectedOn);
   broadcastFanHardware(hw);
 }
 
@@ -628,12 +641,22 @@ function startHardwarePolling() {
         do4: r.ok ? r.do4 : !!(r.cached && r.cached.do4),
         at: r.ok ? r.at : (r.cached ? r.cached.at : null),
         error: r.error || '',
-        expectedOn: fanExpectedOn()
+        expectedOn: fanExpectedOn(),
+        pendingManual: manualPending()
       };
       // 状态存疑时不做"不一致"判定，也不补发停机帧，避免用过期读数误动作。
-      hw.mismatch = hw.ok && !stale && (!!hw.do1 !== !!hw.expectedOn);
+      // 手动指令待重发期间同样豁免：指令在途，DO1 尚未反映新意图属预期暂态。
+      hw.mismatch = !hw.pendingManual && hw.ok && !stale && (!!hw.do1 !== !!hw.expectedOn);
       broadcastFanHardware(hw);
       if (!stale) reconcileHardware(hw);
+      // 手动指令待重发：强开/强关/点动时若继电器 TCP 恰好在重连，指令被软失败暂存，
+      // 这里借 1Hz 轮询在链路恢复后补发，避免「界面强开但风机没启动」的矛盾状态。
+      // 补发成功会广播新状态；不阻塞轮询节奏。
+      try {
+        if (fanController && typeof fanController.retryPendingManual === 'function') {
+          fanController.retryPendingManual();
+        }
+      } catch (e) { /* 补发异常不影响硬件轮询链 */ }
       hwPollTimer = setTimeout(poll, HW_POLL_MS);
     });
   };
