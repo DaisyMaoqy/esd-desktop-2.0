@@ -131,6 +131,7 @@ class TcpFanTransport {
     this.lastOffAt = 0;            // 最近一次逻辑停机帧（风机关）时刻，对账宽限基准
     this._reconnectTimer = null;
     this._connectTimer = null;
+    this._readFailCount = 0;       // 连续读 DO 失败计数，用于半死连接检测
     this.entries = [];
 
     // 构造即发起连接；采集开始时连接通常已就绪。
@@ -409,7 +410,25 @@ class TcpFanTransport {
    * 同一时刻只允许一个在途读请求；连接未就绪或超时返回 ok:false。
    */
   readDoStatus(cb) {
-    const done = (r) => { if (typeof cb === 'function') cb(r); };
+    const self = this;
+    const done = (r) => {
+      // 半死连接检测：读失败累计，连续 3 次且连接标志仍为真（TCP 没收到 RST、
+      // close 事件不触发）→ 主动断开让 close 调度器立即重连（约 reconnectMs 内恢复）。
+      // 背景：自动模式快速重触发循环中，链路可能变半死——isReady 恒真让控制帧
+      // 「幽灵成功」，继电器收不到帧，而读 DO 又一直超时导致 1Hz 对账拿不到
+      // 「断开」读数、补开救不了。旧逻辑要等内核放弃死连接（可能数分钟）才重连。
+      if (r && r.ok) {
+        self._readFailCount = 0;
+      } else {
+        self._readFailCount++;
+        if (self._readFailCount >= 3 && self.connected && self.socket && !self.socket.destroyed) {
+          self._readFailCount = 0;
+          self.lastError = '读 DO 连续失败，疑似半死连接，已强制断开重连';
+          try { self.socket.destroy(); } catch (e) {}
+        }
+      }
+      if (typeof cb === 'function') cb(r);
+    };
     if (this._pendingRead) {
       done({ ok: false, error: '上一次读状态尚未完成', cached: this.lastDoStatus });
       return;
@@ -419,7 +438,6 @@ class TcpFanTransport {
       return;
     }
     const frame = buildReadDoFrame(this.slaveId);
-    const self = this;
     const pend = { cb: cb, timer: null };
     pend.timer = setTimeout(function () {
       if (self._pendingRead === pend) {
