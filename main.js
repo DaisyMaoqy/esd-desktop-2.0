@@ -533,9 +533,12 @@ function broadcastFanRelayConfig() {
 const HW_POLL_MS = 1000;
 const ON_STATES = ['ON', 'MANUAL_ON', 'START_PENDING', 'STOP_PENDING'];
 const RECONCILE_GRACE_MS = 2500;   // 发闭合帧后宽限：等确认帧走完，避免误判刚启动为脱节
-const RECONCILE_COOLDOWN_MS = 5000; // 补停后冷却：连接问题时避免刷屏发帧
+const RECONCILE_COOLDOWN_MS = 5000; // 补停/补开后冷却：连接问题时避免刷屏发帧
+const RECONCILE_START_MISS = 2;     // 期望开机但 DO 断开需连续 N 拍才补开，防单拍读失败误判
 // testHoldOn 已在 broadcastFanState 之前声明（见文件上方），此处不再重复声明。
 let lastReconcileStopAt = 0;
+let lastReconcileStartAt = 0;      // 最近一次补发开机帧时刻（补开冷却基准）
+let expectOnMissStreak = 0;        // 「期望开机但 DO 断开」连续拍数，达标才补开
 let hwPollTimer = null;
 let lastHwSnapshot = null;
 
@@ -605,6 +608,35 @@ function reconcileHardware(hw) {
 }
 
 /**
+ * 对账（反方向·补开）：期望开机但硬件 DO1 断开 → 连续多拍确认后自动补发开机帧。
+ * 治偶发「强开/联动后界面在转、风机实际没启动」：写帧提交成功≠继电器真闭合，
+ * 设备 IO 忙/丢帧/链路半死时 DO1 仍断开，旧逻辑只报"状态不一致"不自愈，只能靠
+ * 用户再点一次。这里连续 RECONCILE_START_MISS 拍确认后补发 ON 帧并带冷却，
+ * 偶发丢帧基本被下一拍自愈；补发后仍断开则保留红色告警提示用户现场检查。
+ */
+function reconcileStartHardware(hw) {
+  if (!hw || !hw.ok || hw.stale) return;
+  if (!fanExpectedOn()) { expectOnMissStreak = 0; return; }   // 不期望开机，清计数
+  if (hw.do1) { expectOnMissStreak = 0; return; }             // 硬件已闭合，一致，清计数
+  if (hw.pendingManual) return;                               // 指令在途暂态，不计数不补发
+  expectOnMissStreak++;
+  if (expectOnMissStreak < RECONCILE_START_MISS) return;      // 需连续确认，防单拍读失败误判
+  const now = Date.now();
+  if (now - lastReconcileStartAt < RECONCILE_COOLDOWN_MS) return; // 冷却内不重发不刷屏
+  lastReconcileStartAt = now;
+  expectOnMissStreak = 0;
+  let r = null;
+  try { r = fanTransport.turnOn('硬件对账：软件期望开机但风机实际断开，自动补发开机'); } catch (e) {}
+  const ok = !!(r && r.ok);
+  sendToRenderer('worker-message', {
+    // 同补停：成功走 log 避免误改连接态；失败走 error 提示条。
+    type: ok ? 'log' : 'error',
+    msg: ok ? '⚠ 检测到风机实际未启动（界面期望开机），已自动补发开机帧，若仍不转请检查继电器/接线/风机供电'
+            : '⚠ 检测到风机实际未启动，但补发开机帧失败：' + ((r && r.error) || '连接未就绪')
+  });
+}
+
+/**
  * 启动 1Hz 硬件状态轮询（仅真实 TCP 执行器支持读状态）。
  * 串行调度：上一次读完成/失败后才排下一轮，避免 setInterval 与 2s 读超时重叠
  * 产生"上一次读状态尚未完成"的假失败。
@@ -623,6 +655,7 @@ function startHardwarePolling() {
     return;
   }
   hwFailStreak = 0;
+  expectOnMissStreak = 0;   // 重启轮询后重新计数，避免沿用上一会话残值误触发补开
   const poll = function () {
     if (gen !== hwPollGen) return;   // 换执行器/重新起链后，旧链自行终止，避免轮询翻倍
     if (!fanTransport || typeof fanTransport.readDoStatus !== 'function') return;
@@ -642,13 +675,16 @@ function startHardwarePolling() {
         at: r.ok ? r.at : (r.cached ? r.cached.at : null),
         error: r.error || '',
         expectedOn: fanExpectedOn(),
-        pendingManual: manualPending()
+        pendingManual: manualPending(),
+        // 最近一次自动补发时刻随快照下发，供界面 tooltip 自包含展示"已补发（时间）"
+        lastStartReconcileAt: lastReconcileStartAt || null,
+        lastStopReconcileAt: lastReconcileStopAt || null
       };
       // 状态存疑时不做"不一致"判定，也不补发停机帧，避免用过期读数误动作。
       // 手动指令待重发期间同样豁免：指令在途，DO1 尚未反映新意图属预期暂态。
       hw.mismatch = !hw.pendingManual && hw.ok && !stale && (!!hw.do1 !== !!hw.expectedOn);
       broadcastFanHardware(hw);
-      if (!stale) reconcileHardware(hw);
+      if (!stale) { reconcileHardware(hw); reconcileStartHardware(hw); }
       // 手动指令待重发：强开/强关/点动时若继电器 TCP 恰好在重连，指令被软失败暂存，
       // 这里借 1Hz 轮询在链路恢复后补发，避免「界面强开但风机没启动」的矛盾状态。
       // 补发成功会广播新状态；不阻塞轮询节奏。

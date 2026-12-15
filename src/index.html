@@ -1109,8 +1109,17 @@ if(api){
     }
     el.textContent = '硬件：' + (on ? '运行中' : '已停止');
     el.className = 'hwstate ' + (mismatch ? 'hw-mismatch' : on ? 'hw-on' : 'hw-off');
+    // 最近一次自动补发时间（5s 内有效），让 tooltip 自包含展示补发结果，无需看横幅。
+    const _fmtT = (t) => (t ? new Date(t).toLocaleTimeString('zh-CN',{hour12:false}) : '');
+    const _startInfo = hw.lastStartReconcileAt && (Date.now()-hw.lastStartReconcileAt<5000)
+      ? '，已自动补发开机帧（'+_fmtT(hw.lastStartReconcileAt)+'）' : '';
+    const _stopInfo = hw.lastStopReconcileAt && (Date.now()-hw.lastStopReconcileAt<5000)
+      ? '，已自动补发停机帧（'+_fmtT(hw.lastStopReconcileAt)+'）' : '';
     el.title = mismatch
-      ? ('⚠ 状态不一致（读数正常，不是读取失败）：软件' + (hw.expectedOn?'期望开机':'待机') + '，但风机实际' + (on?'仍在转':'已停') + '（每秒读取 DO1）')
+      ? (hw.expectedOn
+          ? ('⚠ 启动未生效：软件期望开机但风机实际未转（DO1 每秒读取正常，非读取失败）；连续确认约 2 秒后自动补发开机帧' + _startInfo
+             + '，若仍不转请检查继电器/接线/风机供电，或再点一次「强开」')
+          : ('⚠ 状态不一致（读数正常，不是读取失败）：软件待机，但风机实际仍在转（DO1 每秒读取），将自动补发停机帧' + _stopInfo))
       : ('继电器 DO1 实际' + (on?'闭合':'断开') + '，每秒读取 · ' + (hw.at||''));
   }
   if(api.onFanHardware) api.onFanHardware(renderFanHardware);
