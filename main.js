@@ -563,7 +563,7 @@ function createWindow() {
     width: dipW,
     height: dipH,
     resizable: false,
-    title: '静电传感器实时监测工具',
+    title: '静电传感器实时监测工具 2.0',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
