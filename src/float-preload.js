@@ -10,6 +10,10 @@ contextBridge.exposeInMainWorld('floatApi', {
   onData:      callback => ipcRenderer.on('float-data', (e, d) => callback(d)),
   setIgnore:   ignore => ipcRenderer.send('float-ignore', ignore),
   dragBy:      (dx, dy) => ipcRenderer.send('float-drag-by', { dx, dy }),
+  // 右下角手柄拖拽缩放（上限基准尺寸 4/3）：begin 快照起点，by 上报相对起点的累计 CSS px 水平增量，end 持久化系数
+  resizeBegin: () => ipcRenderer.send('float-resize-begin'),
+  resizeBy:    dx => ipcRenderer.send('float-resize-by', { dx }),
+  resizeEnd:   () => ipcRenderer.send('float-resize-end'),
   close:       () => ipcRenderer.send('float-close'),
   // 单击卡片唤出主界面 / 右键卡片弹出菜单（显示主界面、退出）
   openMain:    () => ipcRenderer.send('float-open-main'),

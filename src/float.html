@@ -52,6 +52,12 @@
   .val span{font-size:12px;color:#7fa8d4}
   .meta{display:flex;justify-content:space-between;font-size:11px;color:#7fa8d4}
   .meta b{color:#d8ecff;font-weight:600;font-variant-numeric:tabular-nums}
+  /* 右下角缩放手柄：按住拖动等比放大，上限为占比基准的 4/3（+1/3）。
+     手柄在卡片内 14px，不占额外布局；-webkit-app-region:no-drag 防被系统拖拽吞事件。 */
+  #grip{position:absolute;right:2px;bottom:2px;width:14px;height:14px;z-index:2;
+    cursor:nwse-resize;-webkit-app-region:no-drag;border-radius:3px}
+  #grip::after{content:"";position:absolute;right:2px;bottom:2px;width:9px;height:9px;
+    border-right:2px solid rgba(0,217,255,.7);border-bottom:2px solid rgba(0,217,255,.7)}
 </style>
 </head>
 <body>
@@ -63,12 +69,14 @@
   </div>
   <div class="val"><b id="fval">--</b><span>V</span></div>
   <div class="meta"><span>温度 <b id="ftemp">--</b></span><span>湿度 <b id="fhum">--</b></span></div>
+  <div id="grip" title="拖动等比放大（最多 +1/3）"></div>
 </div>
 <script>
 const api = window.floatApi;
 const $ = id => document.getElementById(id);
 const card = $('card');
 let drag = null;
+let resizing = null;
 let lastIgnore = true;
 
 // 鼠标穿透：透明区穿透，卡片区可交互。
@@ -83,19 +91,32 @@ document.addEventListener('mousemove', e => {
   const el = document.elementFromPoint(e.clientX, e.clientY);
   const onCard = !!(el && el.closest('#card'));
   setIgnore(!onCard);
-  if(drag && api){
+  if(resizing && api){
+    // 手柄：上报相对起点的累计 CSS px 水平增量；主进程换算 DIP 并等比放大（复用同一 DPI 约定）
+    const dx = e.screenX - resizing.sx, dy = e.screenY - resizing.sy;
+    if(dx !== resizing.dx || dy !== resizing.dy){
+      resizing.dx = dx; resizing.dy = dy; resizing.moved = true;
+      api.resizeBy(dx);
+    }
+  }else if(drag && api){
     const dx = e.screenX - drag.sx, dy = e.screenY - drag.sy;
     drag.sx = e.screenX; drag.sy = e.screenY;
     if(dx || dy){ drag.moved = true; api.dragBy(dx, dy); }
   }
 });
-document.addEventListener('mouseleave', () => { drag = null; setIgnore(true); });
+document.addEventListener('mouseleave', () => {
+  // 主进程 setIgnoreMouseEvents(true,{forward:true})：透明区仍转发 mousemove/mouseup。
+  // 故此处只恢复穿透态，绝不清 drag/resizing —— 否则拖手柄/拖窗口时鼠标稍微越出卡片
+  // （尤其放大时右下角外扩）就会中断手势。统一由 mouseup 结束，窗口外松手也能收到。
+  setIgnore(true);
+});
 document.addEventListener('mouseup', e => {
   // 单击（未拖动）唤出主界面；拖动过则不触发，避免误触
   if(drag && !drag.moved && Math.abs(e.screenX-drag.ox)+Math.abs(e.screenY-drag.oy) < 5){
     if(api) api.openMain();
   }
-  drag = null;
+  if(resizing && api) api.resizeEnd();
+  drag = null; resizing = null;
 });
 // 右键卡片弹出原生菜单：显示主界面 / 退出程序
 document.addEventListener('contextmenu', e => {
@@ -107,7 +128,13 @@ document.addEventListener('contextmenu', e => {
 // 拖拽：JS 手动实现，避免 CSS -webkit-app-region 吞掉 mousemove 导致穿透状态无法恢复
 card.addEventListener('mousedown', e => {
   if(e.button !== 0 || e.target.closest('#fclose')) return;
-  drag = { sx:e.screenX, sy:e.screenY, ox:e.screenX, oy:e.screenY, moved:false };
+  if(e.target.closest('#grip')){
+    // 右下角手柄：进入缩放（与移动互斥），只按水平增量等比放大
+    resizing = { sx:e.screenX, sy:e.screenY, dx:0, dy:0, moved:false };
+    if(api) api.resizeBegin();
+  }else{
+    drag = { sx:e.screenX, sy:e.screenY, ox:e.screenX, oy:e.screenY, moved:false };
+  }
   setIgnore(false);
   e.preventDefault();
 });

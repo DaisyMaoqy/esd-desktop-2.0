@@ -87,23 +87,48 @@ function broadcastLayoutMode(){
 }
 
 // 悬浮球「占比自适应」：与主窗保持设计时的相对比例（FLOAT_PHYS_W/MAIN_PHYS_W ≈ 14.7%），
-// 目标宽(DIP) = max(设计基准/scale, 工作区宽 × MIN_WORKAREA_RATIO × FLOAT_PHYS_W/MAIN_PHYS_W)。
+// 基准宽(DIP) = max(设计基准/scale, 工作区宽 × MIN_WORKAREA_RATIO × FLOAT_PHYS_W/MAIN_PHYS_W)。
 // 屏幕/工作区越大悬浮球越大，同一物理屏不同缩放档位也收敛到同一物理尺寸；
 // zoom 随 dipW 同比缩放，CSS 视口仍恒定 FLOAT_PHYS_W×FLOAT_PHYS_H，float.html 布局零改动；
 // float-drag-by 的「CSS px → DIP」换算同样复用 floatZoom，拖拽仍与鼠标 1:1。
+//
+// 用户放大系数 floatUserScale ∈ [1, 4/3]：右下角手柄拖拽在「占比基准」之上最多再放大 1/3，
+// 持久化到 ESD-CONFIG/float-view-config.json。换显示器/改缩放时基准按新占比重算、系数保留叠加，
+// 尺寸 floatDipW = round(基准 × 系数)，zoom 随之同比，CSS 视口仍恒定 → 内容与拖拽手感都不变。
 const FLOAT_PHYS_W = 200;   // 设计基准（也等于 CSS 视口宽）
 const FLOAT_PHYS_H = 112;
 const FLOAT_ASPECT = FLOAT_PHYS_W / FLOAT_PHYS_H;
-let floatDipW = FLOAT_PHYS_W, floatDipH = FLOAT_PHYS_H;
-let floatZoom = 1, floatScale = 1;
+const FLOAT_MAX_USER_SCALE = 4 / 3;   // 最多在占比基准上再放大 1/3
+let floatDipW = FLOAT_PHYS_W, floatDipH = FLOAT_PHYS_H, floatBaseW = FLOAT_PHYS_W;
+let floatZoom = 1, floatScale = 1, floatUserScale = 1;
+const FLOAT_VIEW_CFG = 'float-view-config.json';
+function floatViewCfgPath(){ return path.join(dataRoot(), 'ESD-CONFIG', FLOAT_VIEW_CFG); }
+function loadFloatUserScale(){
+  try {
+    const p = floatViewCfgPath();
+    if (fs.existsSync(p)) {
+      const s = Number(JSON.parse(fs.readFileSync(p, 'utf8')).userScale);
+      if (Number.isFinite(s)) return Math.max(1, Math.min(FLOAT_MAX_USER_SCALE, s));
+    }
+  } catch (e) {}
+  return 1;
+}
+function saveFloatUserScale(s){
+  try {
+    const p = floatViewCfgPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({ userScale: Math.round(s * 1000) / 1000 }, null, 2), 'utf8');
+  } catch (e) {}
+}
+floatUserScale = loadFloatUserScale();
 function recomputeFloatMetrics(){
   const d = screen.getPrimaryDisplay();
   floatScale = d.scaleFactor || 1;
   const wa = d.workArea;
-  const targetW = Math.max(Math.round(FLOAT_PHYS_W / floatScale),
-                           Math.round(wa.width * MIN_WORKAREA_RATIO * (FLOAT_PHYS_W / MAIN_PHYS_W)));
-  floatDipW = targetW;
-  floatDipH = Math.round(targetW / FLOAT_ASPECT);
+  floatBaseW = Math.max(Math.round(FLOAT_PHYS_W / floatScale),
+                        Math.round(wa.width * MIN_WORKAREA_RATIO * (FLOAT_PHYS_W / MAIN_PHYS_W)));
+  floatDipW = Math.round(floatBaseW * floatUserScale);
+  floatDipH = Math.round(floatDipW / FLOAT_ASPECT);
   floatZoom = floatDipW / FLOAT_PHYS_W;
 }
 
@@ -389,9 +414,12 @@ const fanController = new FanController({
     tMaxRunMs: 60000, tDataTimeoutMs: 5000, cmdRetry: 3
   },
   transport: fanTransport,
-  // 点动保持只在 state=OFF 时才有意义；状态机因自动判级/故障/超时离开 OFF 时必须清除，
-  // 否则联动停止回 OFF 后 testHoldOn 残留、fanExpectedOn() 恒 true，导致对账永不补停。
-  // START_PENDING 是可取消中间态，保留点动豁免。用户主动操作的清理由各自 IPC 处理。
+  // 点动保持的语义是「点一下保持开、状态机 state 仍是 OFF」，仅在 OFF 时才有意义。
+  // 状态机一旦因「自动判级/故障/超时」离开 OFF，说明联动已正式接管风机，必须清 testHoldOn：
+  // 否则联动停止回到 OFF 后 testHoldOn 残留，fanExpectedOn() 恒 true → 对账永不补停、
+  // 界面误判「期望开机但实际停机」。用户主动操作（点动关/切模式/采集复位）走各自的清除点，
+  // 这里兜住所有「非用户主动」的状态迁移，二者互补。
+  // 注：START_PENDING 是可取消中间态（电压回落即回 OFF），保留点动豁免，故不在此清除。
   onStateChange: state => {
     if (testHoldOn && state.state !== 'OFF' && state.state !== 'START_PENDING') {
       clearTestHold();
@@ -1071,6 +1099,47 @@ ipcMain.on('float-drag-by', (e, d) => {
     width: floatDipW,
     height: floatDipH
   });
+});
+
+// ---------- 悬浮球右下角手柄拖拽缩放 ----------
+// 在「占比基准」之上最多再放大 1/3（floatUserScale ∈ [1,4/3]）。缩放时同步更新 DIP 尺寸与 zoom，
+// CSS 视口恒 200×112 → float.html 布局与拖拽换算零改动，字号物理倍率随放大等比提升。
+// 起点快照用「起点 zoom」把累计 CSS px 增量换回 DIP，保证整段拖拽连续无跳变。
+let floatResizeStart = null;
+function clampFloatBounds(x, y, w, h){
+  const area = screen.getPrimaryDisplay().workArea;
+  const m = Math.round(24 / floatScale);
+  return {
+    x: Math.round(Math.max(area.x + m, Math.min(x, area.x + area.width - w - m))),
+    y: Math.round(Math.max(area.y + m, Math.min(y, area.y + area.height - h - m))),
+    width: w, height: h
+  };
+}
+function applyFloatUserScale(scale, anchor){
+  floatUserScale = Math.max(1, Math.min(FLOAT_MAX_USER_SCALE, scale));
+  floatDipW = Math.round(floatBaseW * floatUserScale);
+  floatDipH = Math.round(floatDipW / FLOAT_ASPECT);
+  floatZoom = floatDipW / FLOAT_PHYS_W;
+  if (floatWin && !floatWin.isDestroyed()){
+    floatWin.webContents.setZoomFactor(floatZoom);
+    // 以缩放起点的左上角为锚：放大时向右下扩展；贴右下角时由 clamp 自然改为向左上扩展，不越界。
+    floatWin.setBounds(clampFloatBounds(anchor.x, anchor.y, floatDipW, floatDipH));
+  }
+}
+ipcMain.on('float-resize-begin', () => {
+  if (!floatWin || floatWin.isDestroyed()) return;
+  const [x, y] = floatWin.getPosition();
+  floatResizeStart = { x, y, dipW: floatDipW, zoom: floatZoom, base: floatBaseW };
+});
+ipcMain.on('float-resize-by', (e, d) => {
+  if (!floatResizeStart || !floatWin || floatWin.isDestroyed() || !d) return;
+  // 累计 CSS px 水平增量 × 起点 zoom = DIP 增量；目标宽 clamp 到 [基准, 基准×4/3]。
+  const targetW = floatResizeStart.dipW + (Number(d.dx) || 0) * floatResizeStart.zoom;
+  applyFloatUserScale(targetW / floatResizeStart.base, floatResizeStart);
+});
+ipcMain.on('float-resize-end', () => {
+  floatResizeStart = null;
+  saveFloatUserScale(floatUserScale);
 });
 // 单击悬浮球卡片：唤出主界面（透明区穿透，只有卡片区能收到点击）
 ipcMain.on('float-open-main', showMainWindow);
