@@ -172,17 +172,61 @@ function alarmLevels(cfg) {
 // P1-2：停止线派生规则 deriveFanStopV 定义在 esd-rules.js（判级唯一真源），此处直接使用。
 // 红色阈值即风机启动线；停止线按 t3 同步下移，恒满足 1 <= stopV < startV，杜绝振荡。
 
-// 广播配置到两个窗口 + 同步风机启动线/停止线。
+// ---------- 风机阈值配置（启动线/停止线可独立配置） ----------
+// manualSet=false（默认）：启动线跟随报警红色阈值 t3、停止线按 t3 派生；
+// manualSet=true：一旦用户在界面手改过风机阈值，即脱离 t3 独立保存，互不影响。
+const DEFAULT_FAN_THRESHOLD = { startV: 1500, stopV: 1200, manualSet: false };
+function fanThresholdConfigPath() {
+  return path.join(dataRoot(), 'ESD-CONFIG', 'fan-threshold-config.json');
+}
+/** 归一化并校验：1 <= stopV < startV <= 3000。 */
+function normalizeFanThresholdConfig(o) {
+  const src = o && typeof o === 'object' ? o : {};
+  const clamp = (v, d) => (Number.isFinite(v) && v > 0 ? Math.min(ALARM_V_MAX, Math.round(v)) : d);
+  let startV = clamp(src.startV, DEFAULT_FAN_THRESHOLD.startV);
+  let stopV = clamp(src.stopV, DEFAULT_FAN_THRESHOLD.stopV);
+  if (stopV >= startV) stopV = Math.max(1, startV - 1);   // 保持停止线严格小于启动线
+  return { startV: startV, stopV: stopV, manualSet: !!src.manualSet };
+}
+let fanThresholdConfig = (function loadFanThresholdConfig() {
+  try {
+    const p = fanThresholdConfigPath();
+    if (fs.existsSync(p)) return normalizeFanThresholdConfig(JSON.parse(fs.readFileSync(p, 'utf8')));
+  } catch (e) {}
+  return { ...DEFAULT_FAN_THRESHOLD };
+})();
+
+/** 把当前生效的风机阈值写入状态机：跟随模式用 t3 派生，手动模式用独立值。 */
+function syncFanThresholdsToController() {
+  if (fanThresholdConfig.manualSet) {
+    fanController.config.startV = fanThresholdConfig.startV;
+    fanController.config.stopV = fanThresholdConfig.stopV;
+  } else {
+    fanController.config.startV = alarmConfig.t3;
+    fanController.config.stopV = deriveFanStopV(alarmConfig.t3);
+  }
+}
+
+/** 广播配置到两个窗口 + 同步风机启动线/停止线。 */
 function applyAlarmConfig(cfg, broadcast) {
   alarmConfig = normalizeAlarmConfig(cfg);
-  fanController.config.startV = alarmConfig.t3;
-  fanController.config.stopV = deriveFanStopV(alarmConfig.t3);
+  // 仅当风机阈值处于"跟随"模式时，报警 t3 变更才连带改启动/停止线。
+  syncFanThresholdsToController();
   if (broadcast) {
     broadcastAlarmConfig();
-    // P1-4：阈值变更同时改了 startV/stopV，命令级同步广播 fan-state，
+    // P1-4：阈值变更可能改了 startV/stopV，命令级同步广播 fan-state，
     // 让主界面 fanbar 的启动线/停止线立即刷新（不等下一次状态变化）。
     broadcastFanState(fanController.getState());
+    broadcastFanThresholdConfig();
   }
+}
+
+function broadcastFanThresholdConfig() {
+  sendToRenderer('fan-threshold-config', {
+    startV: fanController.config.startV,
+    stopV: fanController.config.stopV,
+    manualSet: fanThresholdConfig.manualSet
+  });
 }
 
 function broadcastAlarmConfig() {
@@ -276,9 +320,9 @@ const fanController = new FanController({
   }
 });
 
-// 启动时把已保存的报警阈值同步到风机启动线/停止线（此处 fanController 已创建）。
-fanController.config.startV = alarmConfig.t3;
-fanController.config.stopV = deriveFanStopV(alarmConfig.t3);
+// 启动时把已保存的阈值同步到风机启动线/停止线（此处 fanController 已创建）。
+// 跟随模式取 t3 派生值；手动模式取用户上次保存的独立值。
+syncFanThresholdsToController();
 
 // 停止采集 / 退出时统一做安全停机，清掉数据源超时定时器。
 function stopFanSafely() {
@@ -485,6 +529,7 @@ function createWindow() {
     if (win && !win.isDestroyed()) {
       win.webContents.setZoomFactor(zoom);
       win.webContents.send('alarm-config', alarmConfig);
+      broadcastFanThresholdConfig();
     }
   });
   // P2-18：拦截 Ctrl+滚轮缩放，防止 zoom 被写进 Preferences 破坏双锁排版
@@ -728,6 +773,36 @@ ipcMain.on('fan-get-hardware', e => {
 });
 ipcMain.on('fan-config', e => {
   if (e && e.reply) e.reply('fan-config', fanController.getConfig());
+});
+
+// ---------- 风机阈值 IPC（启动线/停止线） ----------
+ipcMain.on('fan-threshold-get', e => {
+  if (e && e.reply) e.reply('fan-threshold-config', {
+    startV: fanController.config.startV,
+    stopV: fanController.config.stopV,
+    manualSet: fanThresholdConfig.manualSet,
+    followStartV: alarmConfig.t3,
+    followStopV: deriveFanStopV(alarmConfig.t3)
+  });
+});
+function saveFanThreshold(cfg) {
+  fanThresholdConfig = normalizeFanThresholdConfig(cfg);
+  syncFanThresholdsToController();
+  // 无论跟随/手动都写盘：跟随模式也要记住 manualSet=false，避免下次误判为已手改。
+  try {
+    const p = fanThresholdConfigPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(fanThresholdConfig, null, 2), 'utf8');
+  } catch (err) {
+    sendToRenderer('worker-message', { type: 'error', msg: '保存风机阈值失败：' + err.message });
+  }
+  broadcastFanThresholdConfig();
+  broadcastFanState(fanController.getState());
+}
+ipcMain.on('fan-threshold-set', (e, cfg) => { saveFanThreshold(cfg); });
+// 恢复跟随报警阈值：清掉手改标记并写盘。
+ipcMain.on('fan-threshold-reset', () => {
+  saveFanThreshold({ startV: alarmConfig.t3, stopV: deriveFanStopV(alarmConfig.t3), manualSet: false });
 });
 
 // ---------- 风机继电器配置 IPC ----------

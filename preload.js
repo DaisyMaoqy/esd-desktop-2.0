@@ -36,6 +36,15 @@ contextBridge.exposeInMainWorld('esdApi', {
     ipcRenderer.send('fan-config');
   }),
   onFanState: callback => ipcRenderer.on('fan-state', (e, state) => callback(state)),
+  // 风机阈值（启动线/停止线）：读、写、恢复跟随报警阈值
+  fanThresholdGet: () => new Promise(resolve => {
+    const handler = (e, cfg) => { ipcRenderer.removeListener('fan-threshold-config', handler); resolve(cfg); };
+    ipcRenderer.once('fan-threshold-config', handler);
+    ipcRenderer.send('fan-threshold-get');
+  }),
+  onFanThreshold: callback => ipcRenderer.on('fan-threshold-config', (e, cfg) => callback(cfg)),
+  fanThresholdSet: cfg => ipcRenderer.send('fan-threshold-set', cfg),
+  fanThresholdReset: () => ipcRenderer.send('fan-threshold-reset'),
   // 硬件真实状态（1Hz 轮询读 DO）：与软件意图状态区分，用于显示"风机实际在不在转"
   onFanHardware: callback => ipcRenderer.on('fan-hardware-status', (e, hw) => callback(hw)),
   fanGetHardware: () => new Promise(resolve => {

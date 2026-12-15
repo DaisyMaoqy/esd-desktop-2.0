@@ -220,6 +220,7 @@
     <button class="btn ghost" id="mock">模拟模式</button>
     <button class="btn ghost" id="floatBtn">悬浮球</button>
     <button class="btn setting" id="alarmBtn">⚙︎ 报警设置</button>
+    <button class="btn setting" id="thresholdBtn">⚙︎ 风机阈值</button>
     <button class="btn setting" id="relayBtn">⚙︎ 继电器设置</button>
     <span class="hint">无设备时可用模拟模式回放真实数据预览界面</span>
   </div>
@@ -378,6 +379,30 @@
     </div>
   </div>
 
+  <!-- 风机阈值设置弹层：启动线/停止线，默认跟随报警红色阈值，手改后独立 -->
+  <div class="mask" id="thresholdMask" role="dialog" aria-modal="true"
+       aria-labelledby="thresholdDlgTitle" aria-describedby="thresholdDlgDesc" aria-hidden="true">
+    <div class="dlg" id="thresholdDlg">
+      <h3 id="thresholdDlgTitle">风机阈值设置</h3>
+      <div class="desc" id="thresholdDlgDesc">设置风机自动启动/停止的电压线。默认跟随报警红色阈值；一旦手动保存即独立生效，不再随报警阈值变化。可点「恢复跟随」回到联动。</div>
+      <div class="row">
+        <span class="lbl">启动线<small>|V| 持续超过此值启动风机</small></span>
+        <input type="number" id="fanStartInput" min="1" max="3000" step="10" value="1100"> V
+      </div>
+      <div class="row">
+        <span class="lbl">停止线<small>|V| 低于此值并持续确认后停机，须小于启动线</small></span>
+        <input type="number" id="fanStopInput" min="1" max="2999" step="10" value="800"> V
+      </div>
+      <p id="thresholdFollowInfo" style="font-size:11.5px;color:var(--txt-dim);padding-left:9px;margin:6px 0 0"></p>
+      <p class="dlg-error" id="thresholdError" role="alert" hidden></p>
+      <div class="acts">
+        <span class="saved" id="thresholdSaved">✓ 已保存并生效</span>
+        <button class="btn ghost" id="thresholdReset" type="button">恢复跟随</button>
+        <button class="btn ghost" id="thresholdCancel" type="button">关闭</button>
+        <button class="btn" id="thresholdSave" type="button">保存设置</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -839,6 +864,77 @@ if(api){
     $('relaySlave').value = cfg.slaveId;
     $('relayInvert').checked = !!cfg.invertLogic;
   });
+
+  // ===== 风机阈值设置弹层（启动线/停止线）=====
+  let thresholdLastFocused = null;
+  const THRESHOLD_FOCUSABLE = '#thresholdDlg input:not(:disabled), #thresholdDlg button:not(:disabled)';
+  function thresholdClearMsg(){
+    const err=$('thresholdError'); err.hidden=true; err.textContent='';
+    $('thresholdSaved').classList.remove('show');
+  }
+  function thresholdShowError(msg){
+    const err=$('thresholdError'); err.textContent=msg; err.hidden=false;
+    $('thresholdSaved').classList.remove('show');
+  }
+  function openThresholdDialog(){
+    thresholdLastFocused = document.activeElement;
+    thresholdClearMsg();
+    if(api.fanThresholdGet) api.fanThresholdGet();
+    $('thresholdMask').classList.add('show');
+    $('thresholdMask').setAttribute('aria-hidden','false');
+    requestAnimationFrame(()=>$('fanStartInput').focus());
+    document.addEventListener('keydown', onThresholdKey, true);
+  }
+  function closeThresholdDialog(){
+    $('thresholdMask').classList.remove('show');
+    $('thresholdMask').setAttribute('aria-hidden','true');
+    document.removeEventListener('keydown', onThresholdKey, true);
+    if(thresholdLastFocused && thresholdLastFocused.focus) thresholdLastFocused.focus();
+  }
+  function onThresholdKey(e){
+    const mask=$('thresholdMask');
+    if(!mask.classList.contains('show')) return;
+    if(e.key==='Escape'){ e.preventDefault(); closeThresholdDialog(); return; }
+    if(e.key!=='Tab') return;
+    const nodes=Array.from(mask.querySelectorAll(THRESHOLD_FOCUSABLE)).filter(el=>el.offsetParent!==null);
+    if(!nodes.length) return;
+    const first=nodes[0], last=nodes[nodes.length-1];
+    if(e.shiftKey && document.activeElement===first){ e.preventDefault(); last.focus(); }
+    else if(!e.shiftKey && document.activeElement===last){ e.preventDefault(); first.focus(); }
+    else if(!mask.contains(document.activeElement)){ e.preventDefault(); first.focus(); }
+  }
+  function thresholdShowSaved(){
+    const tip=$('thresholdSaved'); tip.classList.add('show');
+    setTimeout(()=>tip.classList.remove('show'), 1800);
+  }
+  $('thresholdBtn').onclick = openThresholdDialog;
+  $('thresholdCancel').onclick = closeThresholdDialog;
+  $('thresholdMask').onclick = e => { if(e.target===$('thresholdMask')) closeThresholdDialog(); };
+  $('thresholdSave').onclick = () => {
+    thresholdClearMsg();
+    const startV=+$('fanStartInput').value, stopV=+$('fanStopInput').value;
+    if(!(startV>=1 && startV<=3000)){ thresholdShowError('启动线需在 1~3000 V 之间'); return; }
+    if(!(stopV>=1 && stopV<startV)){ thresholdShowError('停止线需 ≥1 且小于启动线'); return; }
+    api.fanThresholdSet({ startV, stopV, manualSet:true });
+    thresholdShowSaved();
+  };
+  $('thresholdReset').onclick = () => {
+    thresholdClearMsg();
+    api.fanThresholdReset();
+    thresholdShowSaved();
+  };
+  api.onFanThreshold(cfg=>{
+    if(!cfg) return;
+    $('fanStartInput').value = cfg.startV;
+    $('fanStopInput').value = cfg.stopV;
+    const info=$('thresholdFollowInfo');
+    if(cfg.manualSet){
+      info.textContent = '当前独立设置（不随报警阈值变化）· 跟随值应为 ' + cfg.followStartV + ' / ' + cfg.followStopV + ' V';
+    }else{
+      info.textContent = '当前跟随报警红色阈值（' + cfg.followStartV + ' / ' + cfg.followStopV + ' V）· 手改并保存后转为独立';
+    }
+  });
+  if(api.fanThresholdGet) api.fanThresholdGet();   // 初始拉取一次
 
   // ===== P1-4 / P2-5 风机状态渲染（只读主进程 getState() 快照）=====
   const MODE_LABEL = { auto:'自动', 'manual-on':'强开', 'manual-off':'强关' };
