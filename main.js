@@ -107,15 +107,16 @@ function recomputeFloatMetrics(){
   floatZoom = floatDipW / FLOAT_PHYS_W;
 }
 
-// ---------- 数据根目录（P2-16）----------
-// 打包后统一放 app.getPath('userData')（%APPDATA%），避免装在 Program Files 时无写权限；
-// 开发时仍放项目根目录，方便就地查看 CSV / 配置。
+// ---------- 数据根目录 ----------
+// 打包后统一放 exe 同级目录，双击免安装版运行即可在程序旁直接看到 CSV / 配置 / 日志；
+// 开发时仍放项目根目录，方便就地查看。
 function dataRoot() {
-  return app.isPackaged ? app.getPath('userData') : app.getAppPath();
-}
-// 旧版把数据放在 exe 同级；仅用于「读取回退」，避免升级后用户已保存的报警配置丢失。
-function legacyRoot() {
   return app.isPackaged ? path.dirname(process.execPath) : app.getAppPath();
+}
+// 更早版本把数据放在 userData（%APPDATA%\<应用名>）；仅用于「读取回退」，
+// 避免升级后用户已保存的报警配置丢失（首次保存时即写入 exe 同级新位置）。
+function legacyRoot() {
+  return app.isPackaged ? app.getPath('userData') : app.getAppPath();
 }
 
 // ---------- CSV 本地存储 ----------
