@@ -410,7 +410,7 @@ let fanTransport = createFanTransport(fanRelayConfig);
 const fanController = new FanController({
   rules: esdRules,
   config: {
-    startV: 1500, stopV: 1200, tOnMs: 800, tOffMs: 3000,
+    startV: 1500, stopV: 1200, tOnMs: 100, tOffMs: 300,
     tMaxRunMs: 60000, tDataTimeoutMs: 5000, cmdRetry: 3,
     faultRecoverMs: 8000
   },

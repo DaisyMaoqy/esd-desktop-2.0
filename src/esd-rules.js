@@ -34,8 +34,10 @@ function deriveFanStopV(startV) {
 const DEFAULT_CONFIG = Object.freeze({
   startV: THRESHOLDS.fanStart,
   stopV: THRESHOLDS.fanStop,
-  tOnMs: 800,
-  tOffMs: 3000,
+  // 确认期缩短到 100/300ms：接近立即响应，同时仍过滤单帧静电毛刺。
+  // 强开/强关/点动不走确认期，本来就立即执行。
+  tOnMs: 100,
+  tOffMs: 300,
   tMaxRunMs: 60000,
   tDataTimeoutMs: 5000,
   cmdRetry: 3,
