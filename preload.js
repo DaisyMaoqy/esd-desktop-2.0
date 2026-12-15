@@ -36,6 +36,13 @@ contextBridge.exposeInMainWorld('esdApi', {
     ipcRenderer.send('fan-config');
   }),
   onFanState: callback => ipcRenderer.on('fan-state', (e, state) => callback(state)),
+  // 硬件真实状态（1Hz 轮询读 DO）：与软件意图状态区分，用于显示"风机实际在不在转"
+  onFanHardware: callback => ipcRenderer.on('fan-hardware-status', (e, hw) => callback(hw)),
+  fanGetHardware: () => new Promise(resolve => {
+    ipcRenderer.once('fan-hardware-status', (e, hw) => resolve(hw));
+    ipcRenderer.send('fan-get-hardware');
+  }),
+
   // 风机继电器配置（IP/端口/DO 路号，界面内可改 + 测试连接）
   fanRelayGetConfig: () => new Promise(resolve => {
     const handler = (e, cfg) => { ipcRenderer.removeListener('fan-relay-config', handler); resolve(cfg); };

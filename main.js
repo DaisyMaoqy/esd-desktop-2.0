@@ -284,8 +284,18 @@ fanController.config.stopV = deriveFanStopV(alarmConfig.t3);
 function stopFanSafely() {
   if (!fanController || fanController.shutdownDone) return;  // 避免 quit 与 before-quit 重复写安全位
   expectedExit = true;   // P1-3：接下来 worker 的 exit 是本次主动停止导致的，属预期内
+  clearTestHold();       // 退出不豁免点动，确保停机帧发出、对账不再放行
   fanController.onSourceStatus(false);
   fanController.shutdown();
+  // 真实 TCP 执行器：停机帧已同步写出，稍等再关连接，确保数据到达设备。
+  if (hwPollTimer) { clearTimeout(hwPollTimer); hwPollTimer = null; }  // 停止硬件轮询
+  hwPollGen++;   // 在途读回调不再广播/排队
+  // 必须捕获当前执行器：延时闭包若直接引用全局 fanTransport，
+  // 用户快速「停止→开始采集」时会把新会话刚重建的执行器误销毁。
+  const oldTransport = fanTransport;
+  if (oldTransport && typeof oldTransport.destroy === 'function') {
+    setTimeout(function () { oldTransport.destroy(); }, 200);
+  }
 }
 
 // 运行期应用继电器配置：先安全停机（避免换连接时风机失控）→ 换执行器 → 写盘 → 广播。
@@ -316,6 +326,125 @@ function applyFanRelayConfig(cfg) {
 function broadcastFanRelayConfig() {
   sendToRenderer('fan-relay-config', fanRelayConfig);
 }
+
+// ---------- 硬件状态反馈与对账 ----------
+// 继电器是锁存的：写帧成功 / 程序重启 / 异常退出 时，触点可能仍保持闭合，
+// 而软件状态机 state 只是"意图"。每秒读一次 DO 真实状态，让界面显示真实值，
+// 并在"软件期望停机但硬件仍闭合"时自动补发停机帧（强电安全优先）。
+const HW_POLL_MS = 1000;
+const ON_STATES = ['ON', 'MANUAL_ON', 'START_PENDING', 'STOP_PENDING'];
+const RECONCILE_GRACE_MS = 2500;   // 发闭合帧后宽限：等确认帧走完，避免误判刚启动为脱节
+const RECONCILE_COOLDOWN_MS = 5000; // 补停后冷却：连接问题时避免刷屏发帧
+let testHoldOn = false;            // 点动开豁免：点一下开保持，直到点动关/切模式/停机
+let lastReconcileStopAt = 0;
+let hwPollTimer = null;
+let lastHwSnapshot = null;
+
+/** 软件当前是否"期望风机在转"（含点动保持）。 */
+function fanExpectedOn() {
+  if (testHoldOn) return true;
+  const s = fanController.getState();
+  return ON_STATES.indexOf(s.state) >= 0;
+}
+
+/** 广播硬件状态给主界面和悬浮球。 */
+function broadcastFanHardware(hw) {
+  lastHwSnapshot = hw;
+  sendToRenderer('fan-hardware-status', hw);
+  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-fan-hardware', hw);
+}
+
+/** 对账：期望停机但硬件 DO1 闭合 → 宽限/冷却过后补发停机帧。 */
+function reconcileHardware(hw) {
+  if (!hw || !hw.ok || !hw.do1) return;          // 读失败或硬件本就断开，不干预
+  if (fanExpectedOn()) return;                    // 期望开机（含点动），不干预
+  const now = Date.now();
+  if (now - lastReconcileStopAt < RECONCILE_COOLDOWN_MS) return;
+  const st = fanTransport && typeof fanTransport.status === 'function' ? fanTransport.status() : null;
+  const lastOff = st && st.lastOffAt ? st.lastOffAt : 0;
+  const hwTs = st && st.lastDoStatus ? (st.lastDoStatus.ts || 0) : 0;
+  // 宽限只覆盖"刚发过停机帧、尚未读回该帧之后新状态"这一小段窗口。
+  // 旧实现用 lastOnAt（逻辑开机时刻）做基准：常闭接法下强开→强关→自动
+  // 会让宽限从强开算起，把自动后的补停整整拖过 2.5s，看起来像切换没生效。
+  // 一旦读回停机帧之后的状态即解除宽限，据实补停（最多滞后 1 个轮询拍）。
+  if (lastOff && hwTs < lastOff && now - lastOff < RECONCILE_GRACE_MS) return;
+  // 到这一步：软件明确期望停机，硬件却闭合，且不在宽限/冷却期 —— 强制补停。
+  lastReconcileStopAt = now;
+  testHoldOn = false;
+  let r = null;
+  try { r = fanTransport.turnOff('硬件对账：软件待机但风机实际闭合，自动补发停机'); } catch (e) {}
+  const ok = !!(r && r.ok);
+  sendToRenderer('worker-message', {
+    type: ok ? 'status' : 'error',
+    msg: ok ? '⚠ 检测到风机实际仍闭合（界面待机），已自动补发停机帧'
+            : '⚠ 检测到风机实际仍闭合，但补发停机帧失败：' + ((r && r.error) || '连接未就绪')
+  });
+}
+
+/**
+ * 启动 1Hz 硬件状态轮询（仅真实 TCP 执行器支持读状态）。
+ * 串行调度：上一次读完成/失败后才排下一轮，避免 setInterval 与 2s 读超时重叠
+ * 产生"上一次读状态尚未完成"的假失败。
+ * S508R 3022 口实测偶发返回 Modbus 异常 0x81/0x04，单次失败沿用上次读数并标 stale，
+ * 连续 3 次才升级为"硬件：读取失败"，避免界面无意义地频繁闪黄。
+ */
+const HW_FAIL_ALERT_STREAK = 3;
+let hwFailStreak = 0;
+let hwPollGen = 0;
+function startHardwarePolling() {
+  if (hwPollTimer) { clearTimeout(hwPollTimer); hwPollTimer = null; }
+  hwPollGen++;
+  const gen = hwPollGen;
+  if (!fanRelayConfig.enabled || !fanTransport || typeof fanTransport.readDoStatus !== 'function') {
+    broadcastFanHardware({ ok: false, simulated: true, error: '模拟模式无硬件状态' });
+    return;
+  }
+  hwFailStreak = 0;
+  const poll = function () {
+    if (gen !== hwPollGen) return;   // 换执行器/重新起链后，旧链自行终止，避免轮询翻倍
+    if (!fanTransport || typeof fanTransport.readDoStatus !== 'function') return;
+    fanTransport.readDoStatus(function (r) {
+      if (gen !== hwPollGen) return;
+      if (r.ok) hwFailStreak = 0; else hwFailStreak++;
+      const stale = !r.ok && !!r.cached && hwFailStreak < HW_FAIL_ALERT_STREAK;
+      const hw = {
+        ok: stale || !!r.ok,
+        stale: stale,
+        simulated: false,
+        mask: r.ok ? r.mask : (r.cached ? r.cached.mask : null),
+        do1: r.ok ? r.do1 : !!(r.cached && r.cached.do1),
+        do2: r.ok ? r.do2 : !!(r.cached && r.cached.do2),
+        do3: r.ok ? r.do3 : !!(r.cached && r.cached.do3),
+        do4: r.ok ? r.do4 : !!(r.cached && r.cached.do4),
+        at: r.ok ? r.at : (r.cached ? r.cached.at : null),
+        error: r.error || '',
+        expectedOn: fanExpectedOn()
+      };
+      // 状态存疑时不做"不一致"判定，也不补发停机帧，避免用过期读数误动作。
+      hw.mismatch = hw.ok && !stale && (!!hw.do1 !== !!hw.expectedOn);
+      broadcastFanHardware(hw);
+      if (!stale) reconcileHardware(hw);
+      hwPollTimer = setTimeout(poll, HW_POLL_MS);
+    });
+  };
+  hwPollTimer = setTimeout(poll, 0);
+}
+
+// 切模式 / 停止采集 / 退出时清除点动保持，允许对账纠正遗留闭合。
+function clearTestHold() { testHoldOn = false; }
+
+/**
+ * 尽力发一帧停机把硬件对齐到"待机"：直接走执行器，不经状态机 _command，
+ * 因此连接未就绪时只记日志、不会把状态机误推进 FAULT；1Hz 对账仍保留兜底。
+ */
+function alignFanHardwareSafe(reason) {
+  if (!fanTransport || typeof fanTransport.turnOff !== 'function') return null;
+  try { return fanTransport.turnOff(reason); }
+  catch (e) { return null; }
+}
+
+// 启动硬件状态轮询（1Hz）——放在变量/函数定义之后，避免暂时性死区。
+startHardwarePolling();
 
 // 关键：打包后 process.execPath 指向应用 exe 本身，必须让它以纯 Node 模式运行子进程，
 // 否则 worker.js 会被当成 Electron 界面程序启动而失败。开发/打包两种模式都适用。
@@ -585,11 +714,17 @@ ipcMain.on('fan-set-mode', (e, mode) => {
 });
 ipcMain.on('fan-test', (e, action) => {
   const result = fanController.test(action);
+  // 点动是瞬时动作、不改变状态机 state；用 testHoldOn 标记豁免，避免对账把点动开的风机立刻停掉。
+  if (result && result.ok !== false) testHoldOn = (action === 'on');
   broadcastFanState(fanController.getState());
   if (e && e.reply) e.reply('fan-command', result);
 });
 ipcMain.on('fan-get-state', e => {
   if (e && e.reply) e.reply('fan-state', fanController.getState());
+});
+ipcMain.on('fan-get-hardware', e => {
+  const hw = lastHwSnapshot || { ok: false, simulated: !fanRelayConfig.enabled, error: '尚未读取到硬件状态' };
+  if (e && e.reply) e.reply('fan-hardware-status', hw);
 });
 ipcMain.on('fan-config', e => {
   if (e && e.reply) e.reply('fan-config', fanController.getConfig());
