@@ -13,6 +13,7 @@ const esdRules = require('./src/esd-rules.js');           // 判级唯一真源
 const { gradeByVoltage, deriveFanStopV } = esdRules;
 const { FanController } = require('./src/fan-controller.js');
 const { MockFanTransport } = require('./src/fan-transport.js');
+const { TcpFanTransport } = require('./src/fan-transport-tcp.js');
 
 let win = null;
 let worker = null;
@@ -196,11 +197,69 @@ function broadcastFanState(state) {
   if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-fan-state', state);
 }
 
-// 模拟执行器：日志放 ESD-FanLog/fan.log，同时通过回调把动作送到 UI/CSV。
-const fanTransport = new MockFanTransport({
-  logDir: path.join(dataRoot(), 'ESD-FanLog'),
-  onCommandLog: entry => { sendToRenderer('fan-command', entry); }
-});
+// ---------- 风机继电器配置（ESD-CONFIG/fan-relay-config.json） ----------
+// enabled=true 用真实 TCP 继电器执行器；false 回退到模拟执行器（无硬件也能演示）。
+const DEFAULT_FAN_RELAY = {
+  enabled: true, host: '192.168.1.233', port: 3022,
+  slaveId: 1, doIndex: 1, connectTimeout: 3000, reconnectMs: 5000,
+  invertLogic: true   // 现场风机接继电器常闭触点：逻辑开→发断开帧、逻辑关→发闭合帧
+};
+function fanRelayConfigPath() {
+  return path.join(dataRoot(), 'ESD-CONFIG', 'fan-relay-config.json');
+}
+/** 归一化继电器配置；非法字段回退默认，保证界面填错也不会写坏配置。 */
+function normalizeFanRelayConfig(src) {
+  const cfg = { ...DEFAULT_FAN_RELAY };
+  const s = src && typeof src === 'object' ? src : {};
+  if (typeof s.enabled === 'boolean') cfg.enabled = s.enabled;
+  if (typeof s.host === 'string' && s.host.trim()) cfg.host = s.host.trim();
+  if (Number.isFinite(s.port) && s.port > 0 && s.port <= 65535) cfg.port = Math.round(s.port);
+  if (Number.isFinite(s.slaveId) && s.slaveId > 0 && s.slaveId <= 255) cfg.slaveId = Math.round(s.slaveId) & 0xFF;
+  if (Number.isFinite(s.doIndex) && s.doIndex >= 1 && s.doIndex <= 4) cfg.doIndex = Math.round(s.doIndex);
+  if (Number.isFinite(s.connectTimeout) && s.connectTimeout > 0) cfg.connectTimeout = Math.round(s.connectTimeout);
+  if (Number.isFinite(s.reconnectMs) && s.reconnectMs > 0) cfg.reconnectMs = Math.round(s.reconnectMs);
+  if (typeof s.invertLogic === 'boolean') cfg.invertLogic = s.invertLogic;
+  return cfg;
+}
+let fanRelayConfig = (function loadFanRelayConfig() {
+  try {
+    const p = fanRelayConfigPath();
+    if (fs.existsSync(p)) return normalizeFanRelayConfig(JSON.parse(fs.readFileSync(p, 'utf8')));
+  } catch (e) {
+    // 配置损坏时回退默认值，不影响启动
+  }
+  return { ...DEFAULT_FAN_RELAY };
+})();
+
+/** 按配置创建执行器：enabled=true 用 TCP 继电器，否则用模拟执行器。 */
+function createFanTransport(cfg) {
+  if (cfg.enabled) {
+    const t = new TcpFanTransport({
+      host: cfg.host,
+      port: cfg.port,
+      slaveId: cfg.slaveId,
+      doIndex: cfg.doIndex,
+      invertLogic: cfg.invertLogic,
+      connectTimeout: cfg.connectTimeout,
+      reconnectMs: cfg.reconnectMs,
+      logDir: path.join(dataRoot(), 'ESD-FanLog'),
+      onCommandLog: entry => { sendToRenderer('fan-command', entry); }
+    });
+    // 用 'log' 而非 'status'：渲染层把 status 当连接态处理（读 msg.connected），
+    // 不带 connected 的 status 会把「连接中…」误打回「未连接」，造成按钮状态抖动。
+    sendToRenderer('worker-message', {
+      type: 'log',
+      msg: '风机执行器：TCP 继电器 ' + cfg.host + ':' + cfg.port + ' DO' + cfg.doIndex
+    });
+    return t;
+  }
+  return new MockFanTransport({
+    logDir: path.join(dataRoot(), 'ESD-FanLog'),
+    onCommandLog: entry => { sendToRenderer('fan-command', entry); }
+  });
+}
+
+let fanTransport = createFanTransport(fanRelayConfig);
 
 // 单个全局状态机实例：所有数据帧串行驱动它，避免多实例状态漂移。
 const fanController = new FanController({
@@ -227,6 +286,35 @@ function stopFanSafely() {
   expectedExit = true;   // P1-3：接下来 worker 的 exit 是本次主动停止导致的，属预期内
   fanController.onSourceStatus(false);
   fanController.shutdown();
+}
+
+// 运行期应用继电器配置：先安全停机（避免换连接时风机失控）→ 换执行器 → 写盘 → 广播。
+function applyFanRelayConfig(cfg) {
+  fanRelayConfig = normalizeFanRelayConfig(cfg);
+  // 1) 若风机在开，先发停机帧到"旧"地址，否则换了 IP 后旧设备会一直转。
+  try { fanController.turnOffForReconfig(); } catch (e) {}
+  // 2) 关闭旧连接
+  if (fanTransport && typeof fanTransport.destroy === 'function') fanTransport.destroy();
+  // 3) 用新配置重建执行器，并让状态机指向它
+  fanTransport = createFanTransport(fanRelayConfig);
+  fanController.transport = fanTransport;
+  // 4) 写盘
+  try {
+    const p = fanRelayConfigPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(fanRelayConfig, null, 2), 'utf8');
+  } catch (err) {
+    sendToRenderer('worker-message', { type: 'error', msg: '保存继电器配置失败：' + err.message });
+  }
+  // 5) 广播新配置与状态（simulated 标志随之刷新）
+  clearTestHold();
+  broadcastFanRelayConfig();
+  broadcastFanState(fanController.getState());
+  startHardwarePolling();   // 执行器已换，轮询指向新连接
+}
+
+function broadcastFanRelayConfig() {
+  sendToRenderer('fan-relay-config', fanRelayConfig);
 }
 
 // 关键：打包后 process.execPath 指向应用 exe 本身，必须让它以纯 Node 模式运行子进程，
@@ -505,6 +593,44 @@ ipcMain.on('fan-get-state', e => {
 });
 ipcMain.on('fan-config', e => {
   if (e && e.reply) e.reply('fan-config', fanController.getConfig());
+});
+
+// ---------- 风机继电器配置 IPC ----------
+ipcMain.on('fan-relay-get-config', e => {
+  if (e && e.reply) e.reply('fan-relay-config', fanRelayConfig);
+});
+ipcMain.on('fan-relay-set-config', (e, cfg) => {
+  applyFanRelayConfig(cfg);
+});
+// 测试连接：临时连目标 IP:端口，只探测 TCP 能否建立，不发任何控制帧。
+ipcMain.handle('fan-relay-test', async (e, cfg) => {
+  const c = normalizeFanRelayConfig(Object.assign({}, fanRelayConfig, cfg || {}));
+  return await new Promise(resolve => {
+    let settled = false;
+    let iv = null;
+    let timer = null;
+    const probe = new TcpFanTransport({
+      host: c.host, port: c.port, slaveId: c.slaveId, doIndex: c.doIndex,
+      connectTimeout: c.connectTimeout, reconnectMs: 60000,
+      logDir: path.join(dataRoot(), 'ESD-FanLog'),
+      onCommandLog: null
+    });
+    const finish = (ok, msg) => {
+      if (settled) return;
+      settled = true;
+      if (iv) clearInterval(iv);
+      if (timer) clearTimeout(timer);
+      if (probe && typeof probe.destroy === 'function') probe.destroy();
+      resolve({ ok: !!ok, msg: msg });
+    };
+    timer = setTimeout(() => {
+      finish(false, '连接超时（' + c.connectTimeout + 'ms），请检查 IP/端口/防火墙');
+    }, c.connectTimeout + 400);
+    iv = setInterval(() => {
+      if (probe.connected) finish(true, '连接成功 ' + c.host + ':' + c.port);
+      else if (probe.lastError) finish(false, probe.lastError);
+    }, 50);
+  });
 });
 
 // ---------- 报警配置 IPC ----------

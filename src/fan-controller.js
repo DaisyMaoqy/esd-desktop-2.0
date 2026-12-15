@@ -71,7 +71,8 @@ class FanController {
     return {
       state: this.state,
       mode: this.mode,
-      simulated: true,
+      // 执行器可声明 simulated=false 表示真机；Mock/未注入仍视为模拟。
+      simulated: !(this.transport && this.transport.simulated === false),
       reason: this.reason,
       statusLabel: this.statusLabel(),
       since: this.since,
@@ -184,10 +185,19 @@ class FanController {
     return result;
   }
 
+  /**
+   * 换执行器/改配置前的安全停机：若当前处于开启态，用"现有" transport 发一帧停止。
+   * 不改变状态机状态（随后由主进程重建 transport 并复位），仅保证旧设备不失控。
+   */
+  turnOffForReconfig() {
+    if (!isOnState(this.state)) return { ok: true, skipped: true };
+    return this._command('off', '切换继电器配置前安全停机', 'FAN_RECONFIG_STOP');
+  }
+
   /** 运行超时：强制停机 + 告警。 */
   _timeoutStop() {
     this.pendingSince = null;
-    const reason = '运行超过 ' + (this.config.tMaxRunMs / 1000).toFixed(0) + 's，强制停机（模拟）';
+    const reason = '运行超过 ' + (this.config.tMaxRunMs / 1000).toFixed(0) + 's，强制停机';
     this.alarm = { type: 'MAX_RUN_TIMEOUT', message: reason, at: this._stamp() };
     this._setState('OFF', reason);
     this.onSince = null;
@@ -248,7 +258,7 @@ class FanController {
           this._emit('START_CANCELLED', '电压回落，未达到持续确认时间');
         } else if (now - this.pendingSince >= this.config.tOnMs) {
           this.pendingSince = null;
-          const reason = '红色预警持续 ' + this.lastAbsVolt.toFixed(0) + ' V（模拟启动）';
+          const reason = '红色预警持续 ' + this.lastAbsVolt.toFixed(0) + ' V';
           this._setState('ON', reason);
           this.onSince = now;
           this._command('on', reason, 'FAN_START');
@@ -272,7 +282,7 @@ class FanController {
           this._emit('STOP_CANCELLED', '电压高于停止阈值，风机继续运行');
         } else if (now - this.pendingSince >= this.config.tOffMs) {
           this.pendingSince = null;
-          const reason = '电压恢复至 ' + this.lastAbsVolt.toFixed(0) + ' V 持续确认（模拟停止）';
+          const reason = '电压恢复至 ' + this.lastAbsVolt.toFixed(0) + ' V 持续确认';
           this._setState('OFF', reason);
           this.onSince = null;
           this._command('off', reason, 'FAN_STOP');
@@ -299,7 +309,7 @@ class FanController {
       const wasOn = isOnState(this.state);
       this._setState('MANUAL_OFF', '强制关闭（手动闭锁）');
       if (wasOn || this.state === 'MANUAL_ON') {
-        this._command('off', '手动强制关闭（模拟）', 'FAN_MANUAL_OFF');
+        this._command('off', '手动强制关闭', 'FAN_MANUAL_OFF');
       }
       this.alarm = null;
       this._emit('MODE_CHANGE', '控制模式：强制关闭（闭锁自动逻辑）');
@@ -309,7 +319,7 @@ class FanController {
       } else {
         this.onSince = now;
         this._setState('MANUAL_ON', '强制开启（手动）');
-        this._command('on', '手动强制开启（模拟）', 'FAN_MANUAL_ON');
+        this._command('on', '手动强制开启', 'FAN_MANUAL_ON');
       }
       this._emit('MODE_CHANGE', '控制模式：强制开启');
     } else {
@@ -329,7 +339,7 @@ class FanController {
    */
   test(action) {
     if (action !== 'on' && action !== 'off') return { ok: false, simulated: true, error: '无效的点动动作' };
-    const reason = action === 'on' ? '点动测试开启（模拟）' : '点动测试关闭（模拟）';
+    const reason = action === 'on' ? '点动测试开启' : '点动测试关闭';
     const result = this._command(action, reason,
       action === 'on' ? 'FAN_TEST_ON' : 'FAN_TEST_OFF');
     this.lastTest = {
@@ -362,7 +372,7 @@ class FanController {
         this.alarm = null;
         if (this.mode === 'manual-on') {
           this._setState('MANUAL_ON', '数据源恢复，手动强制开启');
-          this._command('on', '数据源恢复后强制开启（模拟）', 'FAN_MANUAL_ON');
+          this._command('on', '数据源恢复后强制开启', 'FAN_MANUAL_ON');
         } else if (this.mode === 'manual-off') {
           this._setState('MANUAL_OFF', '数据源恢复，保持手动闭锁');
         } else {
@@ -400,7 +410,7 @@ class FanController {
       at: this._stamp()
     };
     this._setState('FAULT', '数据源超时未更新，联动进入故障');
-    if (wasOn) this._command('off', '数据源超时安全停机（模拟）', 'FAN_FAULT_STOP');
+    if (wasOn) this._command('off', '数据源超时安全停机', 'FAN_FAULT_STOP');
     this._emit('FAN_FAULT', this.alarm.message, { alarm: true });
     return true;
   }
@@ -416,7 +426,7 @@ class FanController {
     }
     this.sourceConnected = false;
     this.pendingSince = null;
-    const result = this._command('off', '程序退出安全位（模拟停止）', 'FAN_SHUTDOWN');
+    const result = this._command('off', '程序退出安全位', 'FAN_SHUTDOWN');
     this.onSince = null;
     this._setState('OFF', '已停机（退出安全位）');
     this.shutdownDone = true;

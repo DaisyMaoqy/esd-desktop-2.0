@@ -36,6 +36,16 @@ contextBridge.exposeInMainWorld('esdApi', {
     ipcRenderer.send('fan-config');
   }),
   onFanState: callback => ipcRenderer.on('fan-state', (e, state) => callback(state)),
+  // 风机继电器配置（IP/端口/DO 路号，界面内可改 + 测试连接）
+  fanRelayGetConfig: () => new Promise(resolve => {
+    const handler = (e, cfg) => { ipcRenderer.removeListener('fan-relay-config', handler); resolve(cfg); };
+    ipcRenderer.once('fan-relay-config', handler);
+    ipcRenderer.send('fan-relay-get-config');
+  }),
+  onFanRelayConfig: callback => ipcRenderer.on('fan-relay-config', (e, cfg) => callback(cfg)),
+  fanRelaySetConfig: cfg => ipcRenderer.send('fan-relay-set-config', cfg),
+  // 测试连接：临时连一次目标 IP:端口，返回结果（invoke/handle 配对）
+  fanRelayTest: cfg => ipcRenderer.invoke('fan-relay-test', cfg),
 
   // 报警配置（蜂鸣开关 + 黄橙红阈值）：主进程持有真源
   getAlarmConfig: () => new Promise(resolve => {
