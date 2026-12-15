@@ -39,6 +39,33 @@ function recomputeFloatMetrics(){
   floatZoom = floatDipW / FLOAT_PHYS_W;
 }
 
+// 主窗「双锁」：物理内容区恒定 MAIN_PHYS_W×MAIN_PHYS_H，CSS 视口恒定 UI_BASE_W。
+// 参照 esd-multimon 的 mainMetrics() 补一层工作区 fit 兜底：小屏/高缩放下算出的 DIP
+// 放不进工作区时等比收缩，zoom 随 dipW 同比缩放（CSS 视口宽度仍恒定），避免窗口被裁切。
+// 1920×1080 等常规屏 fit 恒为 1，与原有行为逐字节一致。
+const MAIN_PHYS_W = 1358, MAIN_PHYS_H = 835, UI_BASE_W = 1087;
+function mainMetrics() {
+  const d = screen.getPrimaryDisplay();
+  const scale = d.scaleFactor || 1;
+  const wa = d.workArea;
+  let dipW = Math.round(MAIN_PHYS_W / scale);
+  let dipH = Math.round(MAIN_PHYS_H / scale);
+  // 窗口边框/标题栏实测约 6/29 DIP（100% 时），按 scale 反算；留作 fit 余量。
+  const frameW = Math.max(2, Math.round(6 / scale));
+  const frameH = Math.max(2, Math.round(29 / scale));
+  const fit = Math.min(1, (wa.width - frameW) / dipW, (wa.height - frameH) / dipH);
+  if (fit < 1) {
+    dipW = Math.max(320, Math.round(dipW * fit));
+    dipH = Math.max(240, Math.round(dipH * fit));
+  }
+  return {
+    scale, wa, dipW, dipH,
+    zoom: dipW / UI_BASE_W,
+    x: wa.x + Math.round((wa.width - dipW) / 2),
+    y: wa.y + Math.round((wa.height - dipH) / 2)
+  };
+}
+
 // ---------- 数据根目录（P2-16）----------
 // 打包后统一放 app.getPath('userData')（%APPDATA%），避免装在 Program Files 时无写权限；
 // 开发时仍放项目根目录，方便就地查看 CSV / 配置。
@@ -529,11 +556,10 @@ function createWindow() {
   //   scale=2    → DIP 679x418,  zoom 0.6247
   // 旧方案按 scale 反算锁死物理尺寸，150% 下 CSS 视口缩水到约 905x558 导致排版错乱；
   // 只固定 CSS 视口(DIP)则 200% 下窗口物理膨胀到 2176x1336 超出屏幕被裁切。本版双锁解决。
-  const scale = screen.getPrimaryDisplay().scaleFactor || 1;
-  const dipW = Math.round(1358 / scale);
-  const dipH = Math.round(835 / scale);
-  const zoom = dipW / 1087;
+  const m = mainMetrics();
+  const { dipW, dipH, zoom } = m;
   win = new BrowserWindow({
+    x: m.x, y: m.y,
     width: dipW,
     height: dipH,
     resizable: false,
@@ -549,10 +575,11 @@ function createWindow() {
   win.removeMenu();   // 隐藏 Windows 默认菜单栏（File/Edit/View…），界面不需要
   win.webContents.setZoomFactor(zoom);
   win.loadFile(path.join(__dirname, 'src', 'index.html'));
-  // 某些 Electron 版本在 loadFile 时会重置 zoom，加载完成后再确保一次
+  // 某些 Electron 版本在 loadFile 时会重置 zoom，加载完成后再确保一次。
+  // 参照 esd-multimon：每次加载用当前显示器指标动态重算，避免 Chromium 按来源记住上次缩放比例。
   win.webContents.on('did-finish-load', () => {
     if (win && !win.isDestroyed()) {
-      win.webContents.setZoomFactor(zoom);
+      win.webContents.setZoomFactor(mainMetrics().zoom);
       win.webContents.send('alarm-config', alarmConfig);
       broadcastFanThresholdConfig();
     }
@@ -951,13 +978,16 @@ ipcMain.on('float-context-menu', () => {
 // P1-5 / P2-17 共用唯一的 display-metrics-changed 回调：主窗与悬浮球一起重算，
 // 跨不同 DPI 显示器或运行中改缩放都不漂移（不再另起悬浮球专用监听）。
 function onDisplayMetricsChanged(){
-  // 主窗（P2-17）：按 createWindow 同式双锁重算
-  const scale = screen.getPrimaryDisplay().scaleFactor || 1;
-  const dipW = Math.round(1358 / scale), dipH = Math.round(835 / scale);
-  const zoom = dipW / 1087;
+  // 主窗（P2-17）：与 createWindow 共用 mainMetrics()，含工作区 fit 兜底后重算
+  const m = mainMetrics();
   if(win && !win.isDestroyed()){
-    win.setContentSize(dipW, dipH);
-    win.webContents.setZoomFactor(zoom);
+    win.setContentSize(m.dipW, m.dipH);
+    win.webContents.setZoomFactor(m.zoom);
+    // 换到更小的工作区时，只有窗口确实越界才重新居中，不打扰用户拖过的位置。
+    const b = win.getBounds(), wa = m.wa;
+    if(b.x < wa.x || b.y < wa.y || b.x + b.width > wa.x + wa.width || b.y + b.height > wa.y + wa.height){
+      win.setPosition(m.x, m.y);
+    }
   }
   // 悬浮球（P1-5）
   recomputeFloatMetrics();
