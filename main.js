@@ -26,19 +26,6 @@ let tray = null;       // 系统托盘：主窗口隐藏后仍能看到程序在
 // 预期退出不得当作数据源中断，否则会重启 5s 超时定时器，在 shutdownDone 后误报 DATA_TIMEOUT/FAULT。
 let expectedExit = false;
 
-// P1-5 悬浮球 DPI 双锁：物理尺寸恒定 200×112，DIP 按 scale 反算，zoom 锁住 CSS 视口。
-// 与主板窗 createWindow 的 "DIP 反算 + zoomFactor" 同构；拖拽增量只在主进程乘一次 floatZoom。
-const FLOAT_PHYS_W = 200;
-const FLOAT_PHYS_H = 112;
-let floatDipW = FLOAT_PHYS_W, floatDipH = FLOAT_PHYS_H;
-let floatZoom = 1, floatScale = 1;
-function recomputeFloatMetrics(){
-  floatScale = screen.getPrimaryDisplay().scaleFactor || 1;
-  floatDipW = Math.round(FLOAT_PHYS_W / floatScale);
-  floatDipH = Math.round(FLOAT_PHYS_H / floatScale);
-  floatZoom = floatDipW / FLOAT_PHYS_W;
-}
-
 // 主窗「占比自适应」：目标宽 = max(设计物理尺寸反算的 DIP, 工作区宽 × MIN_WORKAREA_RATIO)，
 // 高按 MAIN_PHYS_W:MAIN_PHYS_H 推算，再等比收进工作区（沿用 esd-multimon 的 fit 兜底）。
 // 屏幕越大窗口越大、占工作区宽稳定 80%；同一物理屏不同缩放档位收敛到同一物理尺寸。
@@ -67,6 +54,27 @@ function mainMetrics() {
     x: wa.x + Math.round((wa.width - (dipW + frameW)) / 2),
     y: wa.y + Math.round((wa.height - (dipH + frameH)) / 2)
   };
+}
+
+// 悬浮球「占比自适应」：与主窗保持设计时的相对比例（FLOAT_PHYS_W/MAIN_PHYS_W ≈ 14.7%），
+// 目标宽(DIP) = max(设计基准/scale, 工作区宽 × MIN_WORKAREA_RATIO × FLOAT_PHYS_W/MAIN_PHYS_W)。
+// 屏幕/工作区越大悬浮球越大，同一物理屏不同缩放档位也收敛到同一物理尺寸；
+// zoom 随 dipW 同比缩放，CSS 视口仍恒定 FLOAT_PHYS_W×FLOAT_PHYS_H，float.html 布局零改动；
+// float-drag-by 的「CSS px → DIP」换算同样复用 floatZoom，拖拽仍与鼠标 1:1。
+const FLOAT_PHYS_W = 200;   // 设计基准（也等于 CSS 视口宽）
+const FLOAT_PHYS_H = 112;
+const FLOAT_ASPECT = FLOAT_PHYS_W / FLOAT_PHYS_H;
+let floatDipW = FLOAT_PHYS_W, floatDipH = FLOAT_PHYS_H;
+let floatZoom = 1, floatScale = 1;
+function recomputeFloatMetrics(){
+  const d = screen.getPrimaryDisplay();
+  floatScale = d.scaleFactor || 1;
+  const wa = d.workArea;
+  const targetW = Math.max(Math.round(FLOAT_PHYS_W / floatScale),
+                           Math.round(wa.width * MIN_WORKAREA_RATIO * (FLOAT_PHYS_W / MAIN_PHYS_W)));
+  floatDipW = targetW;
+  floatDipH = Math.round(targetW / FLOAT_ASPECT);
+  floatZoom = floatDipW / FLOAT_PHYS_W;
 }
 
 // ---------- 数据根目录（P2-16）----------
