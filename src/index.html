@@ -1157,10 +1157,11 @@ if(api){
     const el = $('fanHwState');
     if(hw.simulated){ el.textContent='硬件：模拟'; el.className='hwstate hw-off';
       el.title='当前为模拟模式，无硬件状态反馈'; return; }
-    if(hw.stale){ el.textContent='硬件：--'; el.className='hwstate hw-fail';
+    if(hw.stale){ el.style.display='none';
       el.title=(hw.error||'读 DO 状态失败')+' —— 本次读取失败，暂用上次读数；连续 3 次失败才告警'; return; }
-    if(!hw.ok){ el.textContent='硬件：--'; el.className='hwstate hw-fail';
+    if(!hw.ok){ el.style.display='none';   // 读取失败时整个徽标隐藏，恢复读回后自动重现
       el.title=(hw.error||'读 DO 状态失败')+' —— 检查 TCP 连接/防火墙/设备 3022 口'; return; }
+    el.style.display='';   // 硬件状态读回正常，恢复显示徽标
     const on = !!hw.do1;
     const mismatch = !!hw.mismatch;
     // 手动指令待重发：链路重连中，指令尚未送达，DO1 仍是旧态属预期暂态。
