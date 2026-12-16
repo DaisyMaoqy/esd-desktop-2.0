@@ -1110,12 +1110,12 @@ if(api){
     const el = $('fanState');
     // 点动试开：状态机 mode/state 未变（可能是强关待机），但风机实际在转，如实显示避免误判不同步。
     const jog = !!s.jogHold && s.state !== 'FAULT';
-    el.textContent = jog ? '点动试开中' : fanLabel(s);
+    el.textContent = jog ? '试开' : fanLabel(s);
     el.className = 'fanbar-state'
       + (jog || s.state==='ON'||s.state==='MANUAL_ON' ? ' on'
          : s.state==='FAULT' ? ' fault'
          : (s.state==='START_PENDING'||s.state==='STOP_PENDING') ? ' pending' : '');
-    el.setAttribute('aria-label', '风机：' + (jog ? '点动试开中' : fanLabel(s)) + (s.reason ? '，' + s.reason : ''));
+    el.setAttribute('aria-label', '风机：' + (jog ? '试开' : fanLabel(s)) + (s.reason ? '，' + s.reason : ''));
     const rr = $('fanReason');
     let reason = s.reason || '';
     if(jog) reason = '点动试开中（风机保持开启，切模式/停止采集恢复） · ' + reason;
