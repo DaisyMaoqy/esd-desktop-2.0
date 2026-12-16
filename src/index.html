@@ -1098,9 +1098,11 @@ if(api){
   };
   let lastFanState = null, fanStateAt = 0;
   function fanLabel(s){
-    if(s.state==='START_PENDING') return '启动确认中';   // P2-5：区分启动/停止
-    if(s.state==='STOP_PENDING')  return '停止确认中';
-    return s.statusLabel || s.state;                     // 其余复用主进程 statusLabel()
+    // 主状态区只留关键词：待机/启动/运行/停机/强开/强关/故障，细节进悬停提示
+    if(s.state==='START_PENDING') return '启动';
+    if(s.state==='STOP_PENDING')  return '停机';
+    if(s.state==='MANUAL_OFF')    return '强关';
+    return s.statusLabel || s.state;
   }
   function renderFan(s){
     if(!s) return;
@@ -1117,11 +1119,23 @@ if(api){
     const rr = $('fanReason');
     let reason = s.reason || '';
     if(jog) reason = '点动试开中（风机保持开启，切模式/停止采集恢复） · ' + reason;
-    if(s.state==='FAULT'){
-      const guide = FAULT_GUIDE[(s.alarm && s.alarm.type)] || '请切「强关」复位后重连';
-      reason = reason + ' · ' + guide;                   // P2-5：FAULT 原因 + 恢复指引
-    }
-    rr.textContent = reason; rr.title = reason;
+    const guide = (s.state==='FAULT')
+      ? (FAULT_GUIDE[(s.alarm && s.alarm.type)] || '请切「强关」复位后重连')
+      : '';
+    // 界面只保留「待机/启动/停机/故障」一类关键词，详细原因与恢复指引收进悬停提示。
+    // 原因区按截图要求：停机场景显示「停机」（而非「待机」），主状态区「待机」不动。
+    let short;
+    if(s.state==='FAULT') short = '故障';
+    else if(jog) short = '点动试开中';
+    else if(s.state==='START_PENDING') short = '启动';
+    else if(s.state==='STOP_PENDING') short = '停机';
+    else if(s.state==='ON') short = '运行';
+    else if(s.state==='MANUAL_ON') short = '强开';
+    else if(s.state==='MANUAL_OFF') short = '强关';
+    else if(s.state==='OFF') short = '停机';
+    else short = '待机';
+    rr.textContent = short;
+    rr.title = (reason + (guide ? ' · ' + guide : '')) || short;
     $('fanStartV').textContent = s.startV;
     $('fanStopV').textContent  = s.stopV;
     $('fanMode').textContent   = MODE_LABEL[s.mode] || s.mode;
