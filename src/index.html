@@ -1126,7 +1126,7 @@ if(api){
     // 原因区按截图要求：停机场景显示「停机」（而非「待机」），主状态区「待机」不动。
     let short;
     if(s.state==='FAULT') short = '故障';
-    else if(jog) short = '点动试开中';
+    else if(jog) short = '试开';
     else if(s.state==='START_PENDING') short = '启动';
     else if(s.state==='STOP_PENDING') short = '停机';
     else if(s.state==='ON') short = '运行';
@@ -1134,7 +1134,10 @@ if(api){
     else if(s.state==='MANUAL_OFF') short = '强关';
     else if(s.state==='OFF') short = '停机';
     else short = '待机';
-    rr.textContent = short;
+    const mainText = jog ? '试开' : fanLabel(s);
+    // 蓝色小字与主状态关键词重复时（如都是「启动」）隐藏，避免冗余；
+    // 不同才显示（如主状态「待机」、原因「停机」），详情保留在悬停提示。
+    rr.textContent = (short === mainText) ? '' : short;
     rr.title = (reason + (guide ? ' · ' + guide : '')) || short;
     $('fanStartV').textContent = s.startV;
     $('fanStopV').textContent  = s.stopV;
@@ -1154,7 +1157,10 @@ if(api){
     const pct  = Math.min(100, Math.round(done/need*100));
     // 可见区只保留「启动/停机」关键词（与 renderFan 一致），
     // 确认进度与电压详情收进悬停提示。此前这里每 0.5s 用长文案覆盖关键词。
-    $('fanReason').textContent = (s.state==='START_PENDING') ? '启动' : '停机';
+    const short = (s.state==='START_PENDING') ? '启动' : '停机';
+    // 主状态区此时即同词（fanLabel 同为「启动/停机」），重复则隐藏蓝色小字
+    if(s.jogHold) { $('fanReason').textContent = short; return; }
+    $('fanReason').textContent = (short === fanLabel(s)) ? '' : short;
     $('fanReason').title = '确认中 ' + pct + '%（' + (done/1000).toFixed(1) + '/' + (need/1000).toFixed(1) + 's）· ' + (s.reason||'');
   }
   setInterval(tickFanPending, 500);
