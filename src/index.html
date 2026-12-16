@@ -1122,23 +1122,11 @@ if(api){
     const guide = (s.state==='FAULT')
       ? (FAULT_GUIDE[(s.alarm && s.alarm.type)] || '请切「强关」复位后重连')
       : '';
-    // 界面只保留「待机/启动/停机/故障」一类关键词，详细原因与恢复指引收进悬停提示。
-    // 原因区按截图要求：停机场景显示「停机」（而非「待机」），主状态区「待机」不动。
-    let short;
-    if(s.state==='FAULT') short = '故障';
-    else if(jog) short = '试开';
-    else if(s.state==='START_PENDING') short = '启动';
-    else if(s.state==='STOP_PENDING') short = '停机';
-    else if(s.state==='ON') short = '运行';
-    else if(s.state==='MANUAL_ON') short = '强开';
-    else if(s.state==='MANUAL_OFF') short = '强关';
-    else if(s.state==='OFF') short = '停机';
-    else short = '待机';
+    // 界面只保留主状态关键词（待机/启动/停机/运行/强开/强关/故障/试开），
+    // 主状态区之外不再显示任何小字（含停机/启动等原因词），详情全部收进悬停提示。
     const mainText = jog ? '试开' : fanLabel(s);
-    // 蓝色小字与主状态关键词重复时（如都是「启动」）隐藏，避免冗余；
-    // 不同才显示（如主状态「待机」、原因「停机」），详情保留在悬停提示。
-    rr.textContent = (short === mainText) ? '' : short;
-    rr.title = (reason + (guide ? ' · ' + guide : '')) || short;
+    rr.textContent = '';
+    rr.title = (reason + (guide ? ' · ' + guide : '')) || mainText;
     $('fanStartV').textContent = s.startV;
     $('fanStopV').textContent  = s.stopV;
     $('fanMode').textContent   = MODE_LABEL[s.mode] || s.mode;
@@ -1155,12 +1143,8 @@ if(api){
     if(!(need > 0)) return;
     const done = Math.min(need, (s.pendingMs||0) + (Date.now()-fanStateAt));
     const pct  = Math.min(100, Math.round(done/need*100));
-    // 可见区只保留「启动/停机」关键词（与 renderFan 一致），
-    // 确认进度与电压详情收进悬停提示。此前这里每 0.5s 用长文案覆盖关键词。
-    const short = (s.state==='START_PENDING') ? '启动' : '停机';
-    // 主状态区此时即同词（fanLabel 同为「启动/停机」），重复则隐藏蓝色小字
-    if(s.jogHold) { $('fanReason').textContent = short; return; }
-    $('fanReason').textContent = (short === fanLabel(s)) ? '' : short;
+    // 小字不显示（与 renderFan 一致），确认进度与电压详情只进悬停提示。
+    $('fanReason').textContent = '';
     $('fanReason').title = '确认中 ' + pct + '%（' + (done/1000).toFixed(1) + '/' + (need/1000).toFixed(1) + 's）· ' + (s.reason||'');
   }
   setInterval(tickFanPending, 500);
@@ -1173,9 +1157,9 @@ if(api){
     const el = $('fanHwState');
     if(hw.simulated){ el.textContent='硬件：模拟'; el.className='hwstate hw-off';
       el.title='当前为模拟模式，无硬件状态反馈'; return; }
-    if(hw.stale){ el.textContent='硬件：状态未刷新'; el.className='hwstate hw-off';
+    if(hw.stale){ el.textContent='硬件：--'; el.className='hwstate hw-fail';
       el.title=(hw.error||'读 DO 状态失败')+' —— 本次读取失败，暂用上次读数；连续 3 次失败才告警'; return; }
-    if(!hw.ok){ el.textContent='硬件：读取失败'; el.className='hwstate hw-fail';
+    if(!hw.ok){ el.textContent='硬件：--'; el.className='hwstate hw-fail';
       el.title=(hw.error||'读 DO 状态失败')+' —— 检查 TCP 连接/防火墙/设备 3022 口'; return; }
     const on = !!hw.do1;
     const mismatch = !!hw.mismatch;
