@@ -135,6 +135,30 @@ const interval = parseInt(arg('--interval', '1000'), 10);
 const tcpHost = arg('--tcp-host', '');
 const tcpPort = parseInt(arg('--tcp-port', '4001'), 10);
 
+// ---------- 读帧超时保护（高频轮询必需） ----------
+// 旧逻辑只防"上一帧写完没"，不防"上一帧有没有收到响应"：传感器偶发无响应时
+// 请求会持续重叠堆积、数据静默断流，只能等主进程 5s 数据超时进 FAULT 才兜底。
+// 现在：写帧后在 readTimeout 内收到有效响应即正常；超时记一次漏帧，下一拍重发
+// （期间跳过轮询不堆积），并按 2s/5s/15s 无响应三级报警（每级一次，恢复清零）。
+const readTimeout = Math.max(300, interval * 2);
+function sendReadWarn(state, miss, gapMs) {
+  let level = 0, msg = '';
+  if (gapMs >= 15000) {
+    level = 3;
+    msg = '⚠ 传感器已 ' + Math.round(gapMs / 1000) + 's 无响应，请检查传感器电源/接线或串口服务器';
+  } else if (gapMs >= 5000) {
+    level = 2;
+    msg = '⚠ 传感器已 ' + Math.round(gapMs / 1000) + 's 无响应，请检查电源与接线（风机联动将进故障安全停机）';
+  } else if (gapMs >= 2000 && miss >= 3) {
+    level = 1;
+    msg = '⚠ 传感器读超时：连续 ' + miss + ' 帧无响应，检查通讯链路…';
+  }
+  if (!level) return;
+  if (state.lastWarnLevel >= level) return;   // 同一级别只提醒一次，避免刷屏
+  state.lastWarnLevel = level;
+  send({ type: 'warn', level: level, msg: msg, miss: miss, gapMs: gapMs });
+}
+
 // ---------- 真实串口采集 ----------
 async function startLive(portPath) {
   port = new SerialPort({ path: portPath, baudRate, dataBits: 8, stopBits: 1, parity: 'none', autoOpen: false });
@@ -146,11 +170,28 @@ async function startLive(portPath) {
 
   let buf = Buffer.alloc(0);
   let busy = false;
+  // 读帧超时保护：pending 记录在途请求；收到有效响应即清除，超时记漏帧。
+  let pending = { at: 0, timeout: null };
+  const warn = { miss: 0, lastDataAt: 0, lastWarnLevel: 0 };
 
   port.on('data', chunk => {
+    const hadPending = !!pending.timeout;
     buf = Buffer.concat([buf, chunk]);
     if (buf.length > 4096) buf = buf.slice(buf.length - 4096);   // 防止持续垃圾数据时无限增长
-    buf = feedBuffer(buf, slaveId, data => send({ type: 'data', data }));
+    buf = feedBuffer(buf, slaveId, data => {
+      send({ type: 'data', data });
+      if (hadPending) {   // 本拍请求收到了有效响应：清漏帧告警级别
+        warn.lastDataAt = Date.now();
+        warn.lastWarnLevel = 0;
+      }
+    });
+    // 轮询窗口内收到任何字节 = 本拍有响应（链路+从站存活），解除在途等待；
+    // 响应是坏帧时由 feedBuffer 报错，这里只负责"是否答话"的判定。
+    if (hadPending && chunk.length > 0) {
+      if (pending.timeout) { clearTimeout(pending.timeout); pending.timeout = null; }
+      pending.at = 0;
+      busy = false;
+    }
   });
 
   port.on('error', err => {
@@ -160,20 +201,34 @@ async function startLive(portPath) {
     send({ type: 'status', connected: false, port: portPath, msg: '串口已关闭' });
   });
 
-  // 定时轮询：写帧前确保上一帧已处理完
+  // 定时轮询：上一帧"有响应或已判超时"之前不发新请求，避免高频轮询下请求堆积
   const timer = setInterval(() => {
     if (!port || !port.isOpen || busy) return;
     busy = true;
+    pending = { at: Date.now(), timeout: null };
     const frame = buildReadFrame(slaveId);
     port.write(frame, err => {
-      busy = false;
-      if (err) send({ type: 'error', msg: '写串口失败：' + err.message });
+      if (err) {
+        busy = false;
+        pending.timeout = null;
+        send({ type: 'error', msg: '写串口失败：' + err.message });
+        return;
+      }
+      // 在途超时：readTimeout 内没收到任何新数据 → 记漏帧，放行下一拍重发
+      pending.timeout = setTimeout(() => {
+        pending.timeout = null;
+        busy = false;
+        pending.at = 0;
+        warn.miss++;
+        sendReadWarn(warn, warn.miss, warn.lastDataAt ? (Date.now() - warn.lastDataAt) : interval);
+      }, readTimeout);
     });
   }, interval);
 
   // 清理
   const cleanup = () => {
     clearInterval(timer);
+    if (pending.timeout) clearTimeout(pending.timeout);
     if (port && port.isOpen) port.close();
     process.exit(0);
   };
@@ -197,7 +252,7 @@ function startTcpLive(host, tcpport) {
     if (sock && !sock.destroyed) return;
     sock = new net.Socket();
     sock.setNoDelay(true);
-    sock.setTimeout(10000);   // 10s 无数据视为链路异常，重连
+    sock.setTimeout(10000);   // 10s 无数据视为链路异常，重连（兜底）
 
     sock.on('connect', () => {
       buf = Buffer.alloc(0);
@@ -205,9 +260,22 @@ function startTcpLive(host, tcpport) {
              msg: '已连接串口服务器 ' + host + ':' + tcpport + '（从站 ' + slaveId + '）' });
     });
     sock.on('data', chunk => {
+      const hadPending = !!pending.timeout;
       buf = Buffer.concat([buf, chunk]);
       if (buf.length > 4096) buf = buf.slice(buf.length - 4096);
-      buf = feedBuffer(buf, slaveId, data => send({ type: 'data', data }));
+      buf = feedBuffer(buf, slaveId, data => {
+        send({ type: 'data', data });
+        if (hadPending) {   // 本拍请求收到有效响应：清漏帧告警级别
+          warn.lastDataAt = Date.now();
+          warn.lastWarnLevel = 0;
+        }
+      });
+      // 轮询窗口内收到任何字节 = 本拍有响应，解除在途等待（串口模式同逻辑）
+      if (hadPending && chunk.length > 0) {
+        if (pending.timeout) { clearTimeout(pending.timeout); pending.timeout = null; }
+        pending.at = 0;
+        busy = false;
+      }
     });
     sock.on('timeout', () => {
       send({ type: 'error', msg: 'TCP 读超时，准备重连 ' + host + ':' + tcpport });
@@ -228,18 +296,39 @@ function startTcpLive(host, tcpport) {
 
   connect();
 
-  // 定时轮询：连接就绪且上一帧已处理完才写
+  // 读帧超时保护（与串口模式一致）：写帧后 readTimeout 内无响应记漏帧，
+  // 下一拍重发（期间跳过轮询不堆积）；2s/5s/15s 无响应分级报警。
+  let pending = { at: 0, timeout: null };
+  const warn = { miss: 0, lastDataAt: 0, lastWarnLevel: 0 };
+
+  // 定时轮询：连接就绪且上一帧"有响应或已判超时"才写，高频轮询下请求不堆积
   pollTimer = setInterval(() => {
     if (!sock || sock.destroyed || busy) return;
     busy = true;
+    pending = { at: Date.now(), timeout: null };
     const frame = buildReadFrame(slaveId);
     try {
       sock.write(frame, err => {
-        busy = false;
-        if (err) send({ type: 'error', msg: '写 TCP 失败：' + err.message });
+        if (err) {
+          busy = false;
+          if (pending.timeout) { clearTimeout(pending.timeout); pending.timeout = null; }
+          pending.at = 0;
+          send({ type: 'error', msg: '写 TCP 失败：' + err.message });
+          return;
+        }
+        // 在途超时：readTimeout 内没收到任何新数据 → 记漏帧，放行下一拍重发
+        pending.timeout = setTimeout(() => {
+          pending.timeout = null;
+          busy = false;
+          pending.at = 0;
+          warn.miss++;
+          sendReadWarn(warn, warn.miss, warn.lastDataAt ? (Date.now() - warn.lastDataAt) : interval);
+        }, readTimeout);
       });
     } catch (e) {
       busy = false;
+      if (pending.timeout) { clearTimeout(pending.timeout); pending.timeout = null; }
+      pending.at = 0;
       send({ type: 'error', msg: '写 TCP 失败：' + e.message });
     }
   }, interval);
@@ -248,6 +337,7 @@ function startTcpLive(host, tcpport) {
     shouldReconnect = false;
     clearInterval(pollTimer);
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (pending.timeout) clearTimeout(pending.timeout);
     if (sock) { try { sock.destroy(); } catch (e) {} }
     process.exit(0);
   };

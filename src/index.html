@@ -54,6 +54,9 @@
   .notice.show{opacity:1;visibility:visible;transform:translate(-50%,0)}
   .notice[hidden]{display:none}
   .notice.info{border-color:rgba(0,217,255,.55);background:rgba(4,26,48,.94);color:#cdefff}
+  /* 黄色警告条：传感器读超时等链路降级提示，持续存在直到数据帧恢复 */
+  .notice.warn{border-color:rgba(255,210,63,.65);background:rgba(58,44,4,.94);color:#ffe9a8}
+  .notice.warn .notice-ico{background:#ffd23f;color:#241a02}
   .notice-ico{flex:none;width:16px;height:16px;border-radius:50%;
     background:var(--red);color:#1a0a10;font-weight:700;font-size:11px;
     display:inline-flex;align-items:center;justify-content:center}
@@ -645,11 +648,12 @@ function setConnState(next){
 
 // ===== P1-1 / P2-9 提示条管理 =====
 let noticeTimer = null, noticeExpireAt = 0;
+let warnActive = 0;   // 当前传感器读超时警告级别（1黄/2橙/3红），数据帧恢复时清零
 function showNotice(msg, opts){
-  const o = opts || {}, kind = o.kind === 'info' ? 'info' : 'error';
+  const o = opts || {}, kind = o.kind === 'info' ? 'info' : (o.kind === 'warn' ? 'warn' : 'error');
   const box = $('notice');
   box.hidden = false;
-  box.className = 'notice show ' + (kind === 'info' ? 'info' : '');
+  box.className = 'notice show ' + kind;
   $('noticeText').textContent = msg;
   clearTimeout(noticeTimer);
   if(o.sticky){ noticeExpireAt = 0; }
@@ -663,6 +667,12 @@ function pushError(msg){
   const text = String(msg || '未知错误').trim();
   if(!text) return;
   showNotice(text);                                   // 错误：红条，6s
+}
+function clearSensorWarn(){
+  // 有效数据帧到达 = 读超时解除：撤掉黄色/橙色警告条，恢复原提示状态
+  if(!warnActive) return;
+  warnActive = 0;
+  hideNotice();
 }
 $('noticeClose').onclick = () => hideNotice();
 function cleanCsvName(p){ return String(p||'').split(/[\\/]/).pop().replace(/\.csv$/i,''); }
@@ -686,13 +696,22 @@ if(api){
         curPort = msg.port || curPort;
         setConnState('online');
         seriesData = [];
+        clearSensorWarn();
       } else {
         curPort = '';
         setConnState('idle');
+        clearSensorWarn();   // 连接断开时撤掉过期的读超时警告（后续由断连提示接管）
       }
     }
     if(msg.type==='data'){
-      renderData(msg.data);                  // ★ 方案 B：只渲染，不改按钮/连接态
+      clearSensorWarn();                   // 有效数据帧到达：读超时警告解除
+      renderData(msg.data);                // ★ 方案 B：只渲染，不改按钮/连接态
+    }
+    // 传感器读超时分级警告（worker 高频轮询保护）：黄条 sticky，持续直到数据恢复
+    if(msg.type==='warn'){
+      if(warnActive >= (msg.level||1)) return;   // 已在显示同级/更高级，不覆盖
+      warnActive = msg.level || 1;
+      showNotice(msg.msg, {kind:'warn', sticky:true});
     }
     if(msg.type==='csv'){ $('stText').title='CSV 已保存至：'+msg.file; $('csvInfo').textContent='CSV: '+msg.file.split(/[\\/]/).pop(); }
     if(msg.type==='csv-done'){
