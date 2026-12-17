@@ -941,7 +941,42 @@ ipcMain.on(LEGACY['start采集'], handleStartSession);
 ipcMain.on(LEGACY['stop采集'], handleStopSession);
 
 // ---------- 风机联动 IPC ----------
+/**
+ * 停止采集后恢复风机手动可控性。
+ *
+ * 背景（现场缺陷）：「停止采集」会停掉 1Hz 硬件轮询并在 200ms 后 destroy 执行器，
+ * 但界面仍开放强开/强关/点动。此时点强开：_command 判定链路未就绪 → _ensureSocket
+ * 发起异步 TCP 连接、同步返回失败 → deferred 软失败并暂存 pendingManual；而唯一的
+ * 补发驱动 retryPendingManual() 只在硬件轮询里跑，轮询已停 → 指令永久挂起。
+ * 表现为「点第一次风机不动、点第二次（连接已建立）才开」。
+ *
+ * 这里在手动指令前把执行器与轮询一并恢复，首次指令即使仍 deferred，也会在链路
+ * 就绪后由 1Hz 轮询自动补发（对账还会兜底补开/补停），用户只需点一次。
+ *
+ * 安全要点：必须同时清掉 shutdownDone——否则退出时 stopFanSafely() 会因幂等保护
+ * 直接 return，导致「手动开着风机、退出却漏发安全停机帧」。
+ */
+function ensureFanControllable() {
+  if (!fanController) return;
+  let rebuilt = false;
+  if (fanController.shutdownDone) {
+    // 上次「停止采集」已 destroy 执行器；重建并挂回状态机，否则手动指令无处可发。
+    fanTransport = createFanTransport(fanRelayConfig);
+    fanController.transport = fanTransport;
+    fanController.shutdownDone = false;   // 让退出时的安全停机帧能正常发出
+    rebuilt = true;
+  }
+  if (hwPollTimer == null) startHardwarePolling();   // 恢复补发与对账驱动
+  if (rebuilt) {
+    sendToRenderer(CH.WORKER_MESSAGE, {
+      type: 'log',
+      msg: '已恢复风机链路，手动指令将在链路就绪后自动补发'
+    });
+  }
+}
+
 ipcMain.on(CH.FAN_SET_MODE, (e, mode) => {
+  ensureFanControllable();   // 停止采集后执行器已销毁，先恢复链路与补发轮询
   const hadJog = testHoldOn;   // 切模式前是否处于「点动试开」（硬件实际闭合）
   clearTestHold();   // 切模式后不再豁免点动，允许对账纠正遗留闭合
   const prev = fanController.getState();
@@ -960,6 +995,7 @@ ipcMain.on(CH.FAN_SET_MODE, (e, mode) => {
   broadcastFanState(st);
 });
 ipcMain.on(CH.FAN_TEST, (e, action) => {
+  ensureFanControllable();   // 停止采集后执行器已销毁，先恢复链路与补发轮询
   const result = fanController.test(action);
   // 点动是瞬时动作、不改变状态机 state；用 testHoldOn 标记豁免，避免对账把点动开的风机立刻停掉。
   // 强关模式下也允许临时试开（现场试接线）：自动判级仍被强关闭锁，mode/state 不变，
