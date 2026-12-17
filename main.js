@@ -30,6 +30,13 @@ const workerManager = createWorkerManager({
   execPath: process.execPath,
   workerPath: path.join(__dirname, 'src', 'serial-worker.js')
 });
+// 阶段 1：CSV 落盘集中到 core/csv-store.js（纯搬移，保持同步写）。
+const { createCsvStore } = require('./core/csv-store.js');
+const csvStore = createCsvStore({
+  csvDir: () => appPaths.csvDir(),
+  onMessage: m => sendToRenderer('worker-message', m),
+  getFanState: () => (fanController ? fanController.getState() : null)
+});
 
 let win = null;
 let worker = null;
@@ -188,74 +195,11 @@ function saveConnConfig(cfg) {
 }
 
 // ---------- CSV 本地存储 ----------
-// 打包后放 %APPDATA%/<应用名>/ESD-CSV；开发时放项目根目录的 ESD-CSV。
-// 文件名带时间戳与毫秒，避免同一秒内多次启动重名。
-let csvPath = null;   // null 表示未启用
-let csvRowCount = 0;  // P2-1：本次采集写入的数据行数（不含表头与风机事件行），停止时回传界面
-
-function pad(n, len) { return String(n).padStart(len || 2, '0'); }
-
-function csvBaseDir() {
-  return appPaths.csvDir();
-}
-
-function openCsv() {
-  const dir = csvBaseDir();
-  try { fs.mkdirSync(dir, { recursive: true }); }
-  catch (e) { sendToRenderer('worker-message', { type: 'error', msg: '创建CSV目录失败：' + e.message }); return; }
-  const d = new Date();
-  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_` +
-                `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}_${pad(d.getMilliseconds(), 3)}`;
-  csvPath = path.join(dir, `ESD_${stamp}.csv`);
-  csvRowCount = 0;   // P2-1：新文件计数归零
-  const header = '\uFEFF时间,报警等级,静电压(V),原始值,温度(℃),湿度(%),风机状态,控制模式,触发事件\n';
-  try {
-    fs.writeFileSync(csvPath, header, 'utf8');
-    sendToRenderer('worker-message', { type: 'csv', file: csvPath });
-  } catch (e) {
-    csvPath = null;
-    sendToRenderer('worker-message', { type: 'error', msg: '创建CSV文件失败：' + e.message });
-  }
-}
-
-function closeCsv() {
-  // P2-1：返回本次写入结果 {file,count} 供 stop采集 回传界面；未启用返回 null。
-  // quitApp/before-quit 调 closeCsv() 忽略返回值即可。
-  const done = csvPath ? { file: csvPath, count: csvRowCount } : null;
-  csvPath = null; csvRowCount = 0;
-  return done;
-}
-
-function csvCell(v) {
-  const s = v == null ? '' : String(v);
-  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-}
-
-function appendCsv(d) {
-  if (!csvPath || !d) return;
-  const volt = typeof d.value === 'number' ? (d.value * 1000).toFixed(1) : '';
-  const raw = d.raw != null ? d.raw : '';
-  const temp = d.temperature != null ? d.temperature : '';
-  const hum = d.humidity != null ? d.humidity : '';
-  const fan = fanController ? fanController.getState() : null;
-  // 前 6 列顺序保持不变，追加 3 列风机联动信息。
-  const line = `${d.date || ''},${d.level || 0},${volt},${raw},${temp},${hum},` +
-               `${csvCell(fan ? fan.state : '')},${csvCell(fan ? fan.mode : '')},${csvCell(fan ? fan.reason : '')}\n`;
-  try { fs.appendFileSync(csvPath, line, 'utf8'); csvRowCount++; }   // P2-1：成功写一行才计数（不含表头/事件行）
-  catch (e) {
-    sendToRenderer('worker-message', { type: 'error', msg: '写入CSV失败：' + e.message });
-    closeCsv();
-  }
-}
-
-// 状态切换事件写一行 CSV：前 6 列留空，后 3 列填事件对应的风机信息。
-function writeFanEventRow(state, event) {
-  if (!csvPath || !state || !event) return;
-  const text = event.type + ' · ' + (event.message || state.reason || '');
-  const line = `,,,,,,${csvCell(state.state)},${csvCell(state.mode)},${csvCell(text)}\n`;
-  try { fs.appendFileSync(csvPath, line, 'utf8'); }
-  catch (e) { /* 事件行写入失败不影响联动逻辑 */ }
-}
+// 阶段 1：CSV 逻辑已迁至 core/csv-store.js，以下薄封装保证 main.js 其余调用点零改动。
+function openCsv() { return csvStore.openCsv(); }
+function closeCsv() { return csvStore.closeCsv(); }
+function appendCsv(d) { return csvStore.appendCsv(d); }
+function writeFanEventRow(state, event) { return csvStore.writeFanEventRow(state, event); }
 
 // ---------- 报警配置（主进程持有真源，广播到两个窗口） ----------
 // 打包后放 exe 同级的 ESD-CONFIG 目录；开发时放项目根目录。
