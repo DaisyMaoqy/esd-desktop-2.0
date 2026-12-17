@@ -15,6 +15,9 @@ const { FanController } = require('./src/fan-controller.js');
 const { MockFanTransport } = require('./src/fan-transport.js');
 const { TcpFanTransport } = require('./src/fan-transport-tcp.js');
 const { probeSensorTcp } = require('./src/sensor-tcp-probe.js');
+// 阶段 1：数据路径集中到 core/paths.js（工厂注入 app/execPath，纯搬移）。
+const { createPaths } = require('./core/paths.js');
+const appPaths = createPaths(app, process.execPath);
 
 let win = null;
 let worker = null;
@@ -102,7 +105,7 @@ const FLOAT_MAX_USER_SCALE = 4 / 3;   // 最多在占比基准上再放大 1/3
 let floatDipW = FLOAT_PHYS_W, floatDipH = FLOAT_PHYS_H, floatBaseW = FLOAT_PHYS_W;
 let floatZoom = 1, floatScale = 1, floatUserScale = 1;
 const FLOAT_VIEW_CFG = 'float-view-config.json';
-function floatViewCfgPath(){ return path.join(dataRoot(), 'ESD-CONFIG', FLOAT_VIEW_CFG); }
+function floatViewCfgPath(){ return appPaths.floatViewConfigPath(); }
 function loadFloatUserScale(){
   try {
     const p = floatViewCfgPath();
@@ -135,14 +138,11 @@ function recomputeFloatMetrics(){
 // ---------- 数据根目录 ----------
 // 打包后统一放 exe 同级目录，双击免安装版运行即可在程序旁直接看到 CSV / 配置 / 日志；
 // 开发时仍放项目根目录，方便就地查看。
-function dataRoot() {
-  return app.isPackaged ? path.dirname(process.execPath) : app.getAppPath();
-}
+// 阶段 1：路径真源已迁至 core/paths.js，此处保留同名薄封装，main.js 其余调用点零改动。
+function dataRoot() { return appPaths.dataRoot(); }
 // 更早版本把数据放在 userData（%APPDATA%\<应用名>）；仅用于「读取回退」，
 // 避免升级后用户已保存的报警配置丢失（首次保存时即写入 exe 同级新位置）。
-function legacyRoot() {
-  return app.isPackaged ? app.getPath('userData') : app.getAppPath();
-}
+function legacyRoot() { return appPaths.legacyRoot(); }
 
 // ---------- 传感器连接配置（ESD-CONFIG/connection-config.json） ----------
 // 顶部连接区（连接类型/服务器IP/端口/从站/轮询/CSV/串口/波特率）此前不保存，
@@ -153,7 +153,7 @@ const DEFAULT_CONN_CONFIG = {
   port: '', baud: 115200, slave: 1, interval: 1000, saveCsv: false
 };
 function connectionConfigPath() {
-  return path.join(dataRoot(), 'ESD-CONFIG', 'connection-config.json');
+  return appPaths.connectionConfigPath();
 }
 function normalizeConnConfig(src) {
   const s = src && typeof src === 'object' ? src : {};
@@ -201,7 +201,7 @@ let csvRowCount = 0;  // P2-1：本次采集写入的数据行数（不含表头
 function pad(n, len) { return String(n).padStart(len || 2, '0'); }
 
 function csvBaseDir() {
-  return path.join(dataRoot(), 'ESD-CSV');
+  return appPaths.csvDir();
 }
 
 function openCsv() {
@@ -269,7 +269,7 @@ function writeFanEventRow(state, event) {
 const DEFAULT_ALARM_CONFIG = { beep: true, t1: 500, t2: 1000, t3: 1500 };
 
 function alarmConfigPath() {
-  return path.join(dataRoot(), 'ESD-CONFIG', 'alarm-config.json');
+  return appPaths.alarmConfigPath();
 }
 
 const ALARM_V_MAX = 3000;   // P2-8：±3000V 量程上限（与弧形色带 ARC_MAX_V 一致）
@@ -320,7 +320,7 @@ function alarmLevels(cfg) {
 // manualSet=true：一旦用户在界面手改过风机阈值，即脱离 t3 独立保存，互不影响。
 const DEFAULT_FAN_THRESHOLD = { startV: 1500, stopV: 1200, manualSet: false };
 function fanThresholdConfigPath() {
-  return path.join(dataRoot(), 'ESD-CONFIG', 'fan-threshold-config.json');
+  return appPaths.fanThresholdConfigPath();
 }
 /** 归一化并校验：1 <= stopV < startV <= 3000。 */
 function normalizeFanThresholdConfig(o) {
@@ -398,7 +398,7 @@ const DEFAULT_FAN_RELAY = {
   invertLogic: true   // 现场风机接继电器常闭触点：逻辑开→发断开帧、逻辑关→发闭合帧
 };
 function fanRelayConfigPath() {
-  return path.join(dataRoot(), 'ESD-CONFIG', 'fan-relay-config.json');
+  return appPaths.fanRelayConfigPath();
 }
 /** 归一化继电器配置；非法字段回退默认，保证界面填错也不会写坏配置。 */
 function normalizeFanRelayConfig(src) {
