@@ -31,6 +31,15 @@ const workerManager = createWorkerManager({
   workerPath: path.join(__dirname, 'src', 'serial-worker.js')
 });
 // 阶段 1：CSV 落盘集中到 core/csv-store.js（纯搬移，保持同步写）。
+// 阶段 1：双窗口广播配对抽到 windows/broadcast.js（抽取#4，频道名不改）。
+const { createBroadcaster } = require('./windows/broadcast.js');
+const broadcaster = createBroadcaster({
+  sendToMain: (channel, payload) => sendToRenderer(channel, payload),
+  sendToFloat: (channel, payload) => {
+    if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send(channel, payload);
+  },
+  isFloatAlive: () => !!(floatWin && !floatWin.isDestroyed())
+});
 // 阶段 1：硬件对账判定逻辑抽到 core/fan-reconcile.js（纯函数，main.js 保留副作用）。
 const fanReconcile = require('./core/fan-reconcile.js');
 const { createCsvStore } = require('./core/csv-store.js');
@@ -284,8 +293,7 @@ function broadcastFanThresholdConfig() {
 }
 
 function broadcastAlarmConfig() {
-  sendToRenderer('alarm-config', alarmConfig);
-  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-alarm-config', alarmConfig);
+  broadcaster.toBoth('alarm-config', 'float-alarm-config', alarmConfig);
 }
 
 // ---------- 离子风机联动（模拟验证版） ----------
@@ -297,8 +305,7 @@ let testHoldOn = false;
 // 附带 jogHold 让界面如实显示「点动试开中」，避免强关模式下风机实转却显示强制关闭。
 function broadcastFanState(state) {
   const s = Object.assign({}, state, { jogHold: testHoldOn });
-  sendToRenderer('fan-state', s);
-  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-fan-state', s);
+  broadcaster.toBoth('fan-state', 'float-fan-state', s);
 }
 
 // ---------- 风机继电器配置（ESD-CONFIG/fan-relay-config.json） ----------
@@ -498,8 +505,7 @@ function manualPending() {
 /** 广播硬件状态给主界面和悬浮球。 */
 function broadcastFanHardware(hw) {
   lastHwSnapshot = hw;
-  sendToRenderer('fan-hardware-status', hw);
-  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-fan-hardware', hw);
+  broadcaster.toBoth('fan-hardware-status', 'float-fan-hardware', hw);
 }
 
 /** 点动豁免变化/会话复位后，立即刷新硬件快照的期望值并重算 mismatch，
