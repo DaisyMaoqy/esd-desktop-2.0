@@ -5,7 +5,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test",
+    "test": "node --test \"test/*.test.js\"",
     "lint": "node tools/lint.js",
     "worker:test": "node src/serial-worker.js --mock",
     "check": "npm run lint && npm run test",
@@ -31,7 +31,13 @@
       "!ESD-FanLog/**",
       "!README.md",
       "!启动.bat",
-      "!alarm-config.json"
+      "!alarm-config.json",
+      "!test/**",
+      "!tools/**",
+      "!架构优化方案.md",
+      "!完整链路逻辑.md",
+      "!build.log",
+      "!package-lock.json"
     ],
     "win": {
       "signAndEditExecutable": false,
