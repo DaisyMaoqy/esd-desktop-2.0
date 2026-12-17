@@ -103,17 +103,43 @@ npm start
 ## 四、项目结构与技术说明
 
 ```
-esd-desktop/
-├─ main.js              Electron 主进程：窗口 + 管理采集子进程 + IPC 转发
+esd-desktop-2.0/
+├─ main.js              Electron 主进程：窗口 + 采集子进程管理 + 风机联动 + IPC
 ├─ preload.js           contextBridge 安全桥接（渲染进程不直接碰 Node）
 ├─ package.json
 ├─ lib/echarts.min.js   本地 ECharts（离线可用）
+├─ shared/
+│  └─ ipc-channels.js   IPC 频道唯一真源（main / preload / float-preload 共用）
+├─ core/                纯逻辑模块（脱离 Electron 可单测）
+│  ├─ paths.js          数据路径唯一真源（打包=exe同级 / 开发=项目根）
+│  ├─ config-store.js   5 套配置的默认值 / 归一化 / legacy 回退读取
+│  ├─ worker-manager.js 采集子进程 spawn + stdout 行解析
+│  ├─ csv-store.js      CSV 落盘
+│  ├─ fan-reconcile.js  硬件对账纯判定
+│  ├─ modbus.js         CRC16 唯一真源
+│  ├─ command-log.js    fan.log 落盘
+│  └─ logger.js         统一应用日志 app.log（2.1.0 新增）
+├─ windows/broadcast.js 主窗 + 悬浮球双窗口广播配对
+├─ test/                node:test 单元测试（零依赖）
+├─ tools/lint.js        零依赖语法检查（node --check）
 └─ src/
-   ├─ index.html        桌面工具界面
-   └─ serial-worker.js  串口采集子进程（系统 Node 运行）
+   ├─ index.html        桌面工具界面（结构）
+   ├─ ui/main.css       主界面样式
+   ├─ ui/main-ui.js     主界面逻辑
+   ├─ float.html        悬浮球界面
+   ├─ ui/float.css      悬浮球样式
+   ├─ ui/float-ui.js    悬浮球逻辑
+   ├─ fan-controller.js 风机联动状态机（纯逻辑）
+   ├─ fan-transport.js  模拟执行器
+   ├─ fan-transport-tcp.js 真实 TCP 继电器执行器
+   ├─ esd-rules.js      判级唯一真源（纯函数）
+   ├─ serial-worker.js  串口采集子进程（系统 Node 运行）
+   └─ sensor-tcp-probe.js  TCP 连接探测
 ```
 
 **为什么要拆出一个采集子进程？** `serialport` 是原生模块，Electron 内置 Node 的 ABI 与系统 Node 不同，直接在 Electron 里 require 会报版本错。把串口读写放在独立 Node 子进程（用 `process.execPath` 启动），Electron 只负责窗口和 UI、通过 IPC 转发数据，就避开了原生模块重编译这个坑。子进程 stdout 每行一条 JSON 消息（`status` / `data` / `error`）。
+
+**为什么 core/ 里的模块都要"可单测"？** 这是阶段 0~3 架构优化的核心约束：凡是能从 Electron 全局解耦的逻辑都抽成工厂函数 + 依赖注入（`createPaths(app, execPath)`、`createLogger({dir})`），这样 `npm test` 不需要 GUI、不碰真实硬件就能守住行为；只有真正依赖 Electron 全局的部分（窗口实例、IPC 注册）留在 main.js。
 
 ---
 
@@ -124,7 +150,8 @@ esd-desktop/
 - ✅ 真实 Modbus 帧解析验证：23 字节帧、CRC 校验通过、解出 −2.632 kV / 报警 2 与预期一致
 - ✅ 端到端消息流：spawn worker → 主进程收到 status + data
 - ✅ 界面渲染截图验证：仪表盘指针、数值卡片、报警变色、温湿度、帧数、曲线均正常
-- ⏳ **真机联调待做**：目前无硬件在手，接线后需现场验证 COM 口识别和实际读数
+- ✅ **真机联调已通过**（2026-12-17）：采集、风机联动、CSV 行数、5 套配置保存与重启保留、三个配置弹窗回显、停止采集后手动指令一次生效、退出时风机安全停机
+- ✅ 246 项单元测试 + 37 个文件语法检查全绿（`npm run check`）
 
 > 测试环境备忘：当前 agent 环境注入了 `ELECTRON_RUN_AS_NODE=1`，会让 electron.exe 被当成普通 Node 跑（主进程 API 全空）。本地启动若遇到 `ipcMain undefined`，用 `env -u ELECTRON_RUN_AS_NODE npm start` 即可；用户正常双击不会遇到。
 
@@ -132,14 +159,18 @@ esd-desktop/
 
 ## 六、打包成 exe（已完成，重建命令备查）
 
-已产出：`dist\esd-monitor-setup-2.0.0.exe`（NSIS 安装包，双击安装，无需 Node）；
+产物：`dist\esd-monitor-setup-<版本号>.exe`（NSIS 安装包，双击安装，无需 Node）；
 另有 `dist\win-unpacked\` 绿色版（整个目录拷走即可用）。
 
-重建命令（在本目录执行）：
+**发布打包（推荐）**：先过测试与语法检查，再打包——测试不过就不出包。
 ```bash
-npm run dist
+npm run dist:release
 ```
+等价于 `npm run check && electron-builder --win`。日常调试只想快速出包用 `npm run dist`（跳过校验）。
+
 打包配置在 `package.json` 的 `build` 段（`asar:false`、NSIS 中文界面、自动建桌面快捷方式）。
+
+**版本号约定**：`package.json` 的 `version` 是唯一真源——安装包文件名、界面页脚显示、`app.log` 启动行都读它。发版只改这一处，不要在别处硬编码版本号（有防回归测试守着）。
 
 > **本次打包踩坑记录**（换机器重建时可能遇到）：
 > 1. 首次打包报 `Cannot create symbolic link`：electron-builder 解压 winCodeSign 签名工具要建符号链接，非管理员被拒。解决：在 `win` 配置加 `"signAndEditExecutable": false` 跳过签名工具链（不影响运行）。
@@ -149,6 +180,7 @@ npm run dist
 > 3. zip 目标用内置 7za 压缩 255MB 目录报 `System ERROR`，已去掉 zip 目标，只保留 NSIS（绿色版在 win-unpacked，无需 zip）。
 > 4. 文件名用 `${ext}` 拼接时要写成 `xxx-${version}.${ext}`，否则生成的 exe 没有后缀。
 > 5. **打包后子进程关键修复**：`main.js` 里 spawn worker 必须带 `env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }`，否则打包后 process.execPath 指向 exe 本身，worker.js 会被当界面程序启动而失败。已验证打包 exe 的模拟模式能持续输出数据帧。
+> 6. **核验入包内容**：`asar:false` 是散文件布局，新加的目录（`core/`、`shared/`、`src/ui/`）要确认真的进了 `dist/win-unpacked/resources/app/`；HTML 里的相对路径（如 `ui/main.css`）在该布局下才能正确解析。
 
 ---
 
@@ -186,11 +218,37 @@ npm run dist
 ### CSV 与配置文件存放位置
 - 勾选「保存到 CSV」后，每次「开始采集」新建一个带时间戳的文件；**运行中改勾选会在下次开始采集时生效**（不会把一次采集拆成两个文件）。
 - 停止时主界面显示「已保存 N 条 · 文件名」，完整路径在鼠标悬停提示里。
-- 打包版数据统一放 `%APPDATA%\<应用名>\`：
-  - `ESD-CSV\` 采集数据；`ESD-CONFIG\alarm-config.json` 报警配置；2.0 另有 `ESD-FanLog\fan.log` 风机指令日志。
-  - 装在 `C:\Program Files` 等无写权限目录也能正常保存。
-  - 升级前放在 exe 同级的旧 `alarm-config.json` 仍会被读取兼容，不会丢已保存的阈值。
-- 开发版（`npm start`）仍写项目目录下的同名文件夹。
+
+**数据目录（以 `core/paths.js` 为唯一真源）**
+
+| 运行方式 | 数据根目录 | 说明 |
+|---|---|---|
+| 打包版（双击 exe / 安装版） | **exe 同级目录** | 现场可直接在程序旁看到 CSV、配置、日志 |
+| 开发版（`npm start`） | **项目根目录** | 就地查看，方便调试 |
+
+数据根目录下按用途分三个文件夹：
+
+- `ESD-CSV\` 采集数据（每次开始采集生成 `ESD_时间戳.csv`）
+- `ESD-CONFIG\` 5 套配置：`connection-config.json` / `alarm-config.json` / `fan-threshold-config.json` / `fan-relay-config.json` / `float-view-config.json`
+- `ESD-FanLog\` 日志：`fan.log`（风机指令）+ `app.log`（统一应用日志，2.1.0 起）
+
+**旧版配置兼容（legacy 回退，升级不丢配置）**
+
+更早的版本把配置放在 `%APPDATA%\<应用名>\ESD-CONFIG\`。现在读取逻辑是「**新位置优先，不存在则回退读旧位置**」（`core/config-store.js` 的 `readJsonConfig`），5 套配置**全部**支持回退：
+
+- 新位置有文件 → 直接用；
+- 新位置没有、旧位置有 → 用旧位置的，**首次保存时写入新位置**（此后不再依赖旧目录）；
+- 两处都没有或文件损坏 → 用默认值，不影响启动。
+
+> 迁移注意：升级后第一次保存某套配置，旧目录那份就不再被读取了。若想保留旧目录做备份，请在首次保存前先复制一份。装在 `C:\Program Files` 这类无写权限目录时，配置会写不进去（界面会提示保存失败），建议安装到有写权限的目录。
+
+### 日志（2.1.0 新增）
+- `ESD-FanLog\app.log`：统一应用日志，**一行一条**，格式 `[时间] [级别] [标签] 消息 | 字段`。
+- 记录范围：连接事件、命令下发、对账补停/补开、配置变更、生命周期、异常（worker stderr / 解析失败 / CSV 与配置写失败）。
+- **采集帧不记**（1Hz 会把真正的事件冲掉）；硬件读失败只在升级为告警的那一拍记一次。
+- 滚动策略：单文件上限 1MB，归档 `app.log.1` ~ `app.log.3`，更旧的自动删除。
+- 写盘失败静默降级：日志本身绝不抛异常、绝不影响联动主流程（强电控制软件的安全底线）。
+- 现场排查建议：先看 `app.log` 的启动行（含版本号、是否打包、数据目录），再看风机相关的 `对账` / `风机指令` / `风机状态` 条目。
 
 ### 连接状态与错误提示
 - 点「开始采集」立即显示「连接中…」；连接成功变「已连接 · COMx」，失败自动回到「未连接」。
@@ -212,7 +270,9 @@ npm run dist
 
 - 手动按钮：`自动` / `强开` / `强关` 切模式，`点动开` / `点动关` 单次测试；所有状态由主进程广播回推，界面不自行改写。
 - `FAULT` 会显示具体原因（数据源超时 / 执行失败 / 运行超时）与恢复指引；**正常点「停止」不会误报故障**。
-- 本版是**模拟执行器**：指令写入 `ESD-FanLog\fan.log` 并联动 UI/CSV，不驱动真实硬件。接真实 IO 时替换 `src\fan-transport.js` 即可，`fan-controller.js` 状态机无需改动。
+- **停止采集后仍可手动控制风机**（2.1.0 修复）：停止采集会销毁执行器并停掉 1Hz 轮询，此时点强开/强关/点动，主进程会先重建执行器并恢复轮询，**只需点一次**，1~2 秒内响应（此前首次点击必然挂起要点两次）。
+- 继电器设置支持「测试连接」：只探测 TCP 能否建立，**不发任何控制帧**，可安全用于现场排查网络。
+- 执行器二选一：`enabled=true` 用真实 TCP 继电器（`src\fan-transport-tcp.js`，Modbus 写线圈 + 1Hz 读 DO 对账），`false` 回退模拟执行器（`src\fan-transport.js`，只记日志不驱动硬件）。切换时主进程会先向旧地址发停机帧，避免换 IP 后旧设备一直转。
 - 2.0 使用独立 `appId` 与产品名，可与 1.0 同时安装、互不覆盖。
 
 ---
