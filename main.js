@@ -19,6 +19,11 @@ const { probeSensorTcp } = require('./src/sensor-tcp-probe.js');
 // 阶段 1：数据路径集中到 core/paths.js（工厂注入 app/execPath，纯搬移）。
 const { createPaths } = require('./core/paths.js');
 const appPaths = createPaths(app, process.execPath);
+// 阶段 3：统一应用日志（ESD-FanLog/app.log，1MB×3 滚动）。
+// 只记连接事件/命令下发/对账补发/配置变更/异常；**采集帧不记**（1Hz 会把事件冲掉）。
+// logger 自身永不抛异常，写盘失败静默降级，绝不影响联动主流程。
+const { createLogger } = require('./core/logger.js');
+const appLog = createLogger({ dir: () => appPaths.fanLogDir() });
 // 阶段 1：5 套配置的默认值/normalize/读取集中到 core/config-store.js（纯搬移）。
 const {
   DEFAULT_CONN_CONFIG, DEFAULT_ALARM_CONFIG, ALARM_V_MAX,
@@ -47,7 +52,12 @@ const fanReconcile = require('./core/fan-reconcile.js');
 const { createCsvStore } = require('./core/csv-store.js');
 const csvStore = createCsvStore({
   csvDir: () => appPaths.csvDir(),
-  onMessage: m => sendToRenderer(CH.WORKER_MESSAGE, m),
+  onMessage: m => {
+    // 阶段 3：CSV 打开/写失败此前只在界面提示条闪 6 秒，出了现场就查不到了，这里留痕。
+    if (m && m.type === 'error') appLog.error('CSV', m.msg);
+    if (m && m.type === 'csv') appLog.info('CSV', '新建采集文件', { file: m.file });
+    sendToRenderer(CH.WORKER_MESSAGE, m);
+  },
   getFanState: () => (fanController ? fanController.getState() : null)
 });
 
@@ -152,7 +162,10 @@ function saveFloatUserScale(s){
     const p = floatViewCfgPath();
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify({ userScale: Math.round(s * 1000) / 1000 }, null, 2), 'utf8');
-  } catch (e) {}
+    appLog.info('配置', '保存悬浮球缩放', { userScale: Math.round(s * 1000) / 1000 });
+  } catch (e) {
+    appLog.error('配置', '保存悬浮球缩放失败', { error: e.message });
+  }
 }
 floatUserScale = loadFloatUserScale();
 function recomputeFloatMetrics(){
@@ -201,7 +214,17 @@ function saveConnConfig(cfg) {
     const p = connectionConfigPath();
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(connConfig, null, 2), 'utf8');
+    appLog.info('配置', '保存连接配置', {
+      connType: connConfig.connType,
+      target: connConfig.connType === 'tcp'
+        ? connConfig.tcpHost + ':' + connConfig.tcpPort
+        : connConfig.port,
+      slave: connConfig.slave,
+      interval: connConfig.interval,
+      saveCsv: connConfig.saveCsv
+    });
   } catch (err) {
+    appLog.error('配置', '保存连接配置失败', { error: err.message });
     sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '保存连接配置失败：' + err.message });
   }
   broadcastConnConfig();
@@ -338,7 +361,15 @@ function createFanTransport(cfg) {
       connectTimeout: cfg.connectTimeout,
       reconnectMs: cfg.reconnectMs,
       logDir: path.join(dataRoot(), 'ESD-FanLog'),
-      onCommandLog: entry => { sendToRenderer(CH.FAN_COMMAND, entry); }
+      onCommandLog: entry => {
+        // 阶段 3：命令下发留痕（fan.log 只记动作本身，这里额外记成功/失败与原因）。
+        appLog.info('风机指令', '下发 ' + (entry && entry.action ? entry.action : '?'), {
+          ok: entry && entry.ok !== false,
+          reason: entry && entry.reason,
+          error: entry && entry.error
+        });
+        sendToRenderer(CH.FAN_COMMAND, entry);
+      }
     });
     // 用 'log' 而非 'status'：渲染层把 status 当连接态处理（读 msg.connected），
     // 不带 connected 的 status 会把「连接中…」误打回「未连接」，造成按钮状态抖动。
@@ -346,11 +377,22 @@ function createFanTransport(cfg) {
       type: 'log',
       msg: '风机执行器：TCP 继电器 ' + cfg.host + ':' + cfg.port + ' DO' + cfg.doIndex
     });
+    appLog.info('风机', '创建执行器：TCP 继电器', {
+      host: cfg.host, port: cfg.port, doIndex: cfg.doIndex, slaveId: cfg.slaveId, invertLogic: cfg.invertLogic
+    });
     return t;
   }
+  appLog.info('风机', '创建执行器：模拟（未启用真实继电器）');
   return new MockFanTransport({
     logDir: path.join(dataRoot(), 'ESD-FanLog'),
-    onCommandLog: entry => { sendToRenderer(CH.FAN_COMMAND, entry); }
+    onCommandLog: entry => {
+      appLog.info('风机指令', '下发 ' + (entry && entry.action ? entry.action : '?') + '（模拟）', {
+        ok: entry && entry.ok !== false,
+        reason: entry && entry.reason,
+        logError: entry && entry.logError
+      });
+      sendToRenderer(CH.FAN_COMMAND, entry);
+    }
   });
 }
 
@@ -371,7 +413,17 @@ const fanController = new FanController({
   // 界面误判「期望开机但实际停机」。用户主动操作（点动关/切模式/采集复位）走各自的清除点，
   // 这里兜住所有「非用户主动」的状态迁移，二者互补。
   // 注：START_PENDING 是可取消中间态（电压回落即回 OFF），保留点动豁免，故不在此清除。
-  onStateChange: state => {
+  onStateChange: (state, change) => {
+    // 阶段 3：状态迁移留痕。_setState 在「状态变化」或「仅原因变化」时都会回调，
+    // 而部分 reason 带实时电压（如「红色预警确认中：1520 V」），可能逐帧变化；
+    // 因此状态真正迁移记 info，仅原因变化降到 debug（默认 minLevel=info 会丢弃），避免 1Hz 刷屏。
+    if (!change || change.from !== change.to) {
+      appLog.info('风机状态', (state && state.state) + ' · ' + (state && state.mode), {
+        from: change && change.from, reason: state && state.reason
+      });
+    } else {
+      appLog.debug('风机状态', '原因变化 · ' + (state && state.state), { reason: state && state.reason });
+    }
     if (testHoldOn && state.state !== 'OFF' && state.state !== 'START_PENDING') {
       clearTestHold();
       refreshHwExpected();
@@ -384,6 +436,11 @@ const fanController = new FanController({
     broadcastFanState(state);
   },
   onEvent: event => {
+    // 阶段 3：联动事件留痕（与 CSV 事件行同源，便于无界面时回溯）。
+    appLog.info('风机事件', (event && event.type) + ' · ' + (event && event.message), {
+      state: event && event.state,
+      mode: event && event.mode
+    });
     writeFanEventRow(fanController.getState(), event);
     broadcastFanState(fanController.getState());
   }
@@ -396,6 +453,7 @@ syncFanThresholdsToController();
 // 停止采集 / 退出时统一做安全停机，清掉数据源超时定时器。
 function stopFanSafely() {
   if (!fanController || fanController.shutdownDone) return;  // 避免 quit 与 before-quit 重复写安全位
+  appLog.info('风机', '安全停机开始', { state: fanController.getState().state });
   expectedExit = true;   // P1-3：接下来 worker 的 exit 是本次主动停止导致的，属预期内
   clearTestHold();       // 退出不豁免点动，确保停机帧发出、对账不再放行
   refreshHwExpected();  // 点动保持期间 expectedOn=true，退出后立即刷新，避免界面残留「状态不一致」
@@ -421,6 +479,7 @@ function stopFanSafely() {
  */
 function resetFanForNewSession() {
   const jogHold = testHoldOn;     // 复位前是否处于「点动开保持」（风机实际在转，state 却是 OFF）
+  appLog.info('风机', '新会话复位', { jogHold: jogHold });
   clearTestHold();
   lastReconcileStopAt = 0;
   if (fanController.shutdownDone) {
@@ -450,8 +509,14 @@ function resetFanForNewSession() {
 // 运行期应用继电器配置：先安全停机（避免换连接时风机失控）→ 换执行器 → 写盘 → 广播。
 function applyFanRelayConfig(cfg) {
   fanRelayConfig = normalizeFanRelayConfig(cfg);
+  appLog.info('配置', '应用继电器配置', {
+    enabled: fanRelayConfig.enabled, host: fanRelayConfig.host, port: fanRelayConfig.port,
+    doIndex: fanRelayConfig.doIndex, slaveId: fanRelayConfig.slaveId, invertLogic: fanRelayConfig.invertLogic
+  });
   // 1) 若风机在开，先发停机帧到"旧"地址，否则换了 IP 后旧设备会一直转。
-  try { fanController.turnOffForReconfig(); } catch (e) {}
+  try { fanController.turnOffForReconfig(); } catch (e) {
+    appLog.warn('配置', '换配置前停机帧异常', { error: e.message });
+  }
   // 2) 关闭旧连接
   if (fanTransport && typeof fanTransport.destroy === 'function') fanTransport.destroy();
   // 3) 用新配置重建执行器，并让状态机指向它
@@ -463,6 +528,7 @@ function applyFanRelayConfig(cfg) {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(fanRelayConfig, null, 2), 'utf8');
   } catch (err) {
+    appLog.error('配置', '保存继电器配置失败', { error: err.message });
     sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '保存继电器配置失败：' + err.message });
   }
   // 5) 广播新配置与状态（simulated 标志随之刷新）
@@ -538,8 +604,14 @@ function reconcileHardware(hw) {
   lastReconcileStopAt = now;
   testHoldOn = false;
   let r = null;
-  try { r = fanTransport.turnOff('硬件对账：软件待机但风机实际闭合，自动补发停机'); } catch (e) {}
+  try { r = fanTransport.turnOff('硬件对账：软件待机但风机实际闭合，自动补发停机'); } catch (e) {
+    appLog.error('对账', '补发停机帧抛异常', { error: e.message });
+  }
   const ok = !!(r && r.ok);
+  // 阶段 3：对账补停是安全关键动作，必须留痕（成功/失败都要记）。
+  appLog.warn('对账', '软件待机但硬件仍闭合 → 补发停机帧', {
+    ok: ok, error: (r && r.error) || (ok ? '' : '连接未就绪')
+  });
   sendToRenderer(CH.WORKER_MESSAGE, {
     // 成功提示用 'log' 而非 'status'：不带 connected 的 status 会被界面当成"连接断开"，
     // 把连接态打回 idle（start/stop 按钮错乱、强开/强关被误恢复显示）。失败仍走 error 提示条。
@@ -568,8 +640,14 @@ function reconcileStartHardware(hw) {
   if (!verdict.shouldStart) return;
   lastReconcileStartAt = verdict.lastAt;
   let r = null;
-  try { r = fanTransport.turnOn('硬件对账：软件期望开机但风机实际断开，自动补发开机'); } catch (e) {}
+  try { r = fanTransport.turnOn('硬件对账：软件期望开机但风机实际断开，自动补发开机'); } catch (e) {
+    appLog.error('对账', '补发开机帧抛异常', { error: e.message });
+  }
   const ok = !!(r && r.ok);
+  // 阶段 3：对账补开同样留痕（连续多拍确认后才触发，量小）。
+  appLog.warn('对账', '软件期望开机但硬件断开 → 补发开机帧', {
+    ok: ok, error: (r && r.error) || (ok ? '' : '连接未就绪')
+  });
   sendToRenderer(CH.WORKER_MESSAGE, {
     // 同补停：成功走 log 避免误改连接态；失败走 error 提示条。
     type: ok ? 'log' : 'error',
@@ -604,6 +682,12 @@ function startHardwarePolling() {
     fanTransport.readDoStatus(function (r) {
       if (gen !== hwPollGen) return;
       if (r.ok) hwFailStreak = 0; else hwFailStreak++;
+      // 阶段 3：只在「连续读失败刚升级为告警」的那一拍记一次，避免 1Hz 刷屏。
+      if (!r.ok && hwFailStreak === fanReconcile.HW_FAIL_ALERT_STREAK) {
+        appLog.warn('硬件', '连续读 DO 失败，升级为读取失败告警', {
+          streak: hwFailStreak, error: r.error
+        });
+      }
       // 快照构造与 mismatch 判定委托 core/fan-reconcile.js（含 stale 沿用缓存）。
       // 最近一次自动补发时刻随快照下发，供界面 tooltip 自包含展示"已补发（时间）"。
       const hw = fanReconcile.buildHardwareSnapshot(r, {
@@ -623,7 +707,10 @@ function startHardwarePolling() {
         if (fanController && typeof fanController.retryPendingManual === 'function') {
           fanController.retryPendingManual();
         }
-      } catch (e) { /* 补发异常不影响硬件轮询链 */ }
+      } catch (e) {
+        // 补发异常不影响硬件轮询链，但必须留痕（阶段 3）：否则「界面强开风机不动」无线索可查。
+        appLog.error('风机', '手动指令补发异常', { error: e.message });
+      }
       hwPollTimer = setTimeout(poll, HW_POLL_MS);
     });
   };
@@ -639,8 +726,14 @@ function clearTestHold() { testHoldOn = false; }
  */
 function alignFanHardwareSafe(reason) {
   if (!fanTransport || typeof fanTransport.turnOff !== 'function') return null;
-  try { return fanTransport.turnOff(reason); }
-  catch (e) { return null; }
+  try {
+    const r = fanTransport.turnOff(reason);
+    appLog.info('风机', '硬件安全对齐（补停机帧）', { reason: reason, ok: !!(r && r.ok) });
+    return r;
+  } catch (e) {
+    appLog.warn('风机', '硬件安全对齐抛异常', { reason: reason, error: e.message });
+    return null;
+  }
 }
 
 // 启动硬件状态轮询（1Hz）——放在变量/函数定义之后，避免暂时性死区。
@@ -732,6 +825,7 @@ function showMainWindow() {
 function quitApp() {
   if (quitting) return;
   quitting = true;
+  appLog.info('生命周期', '用户退出程序');
   stopWorker();
   closeCsv();
   stopFanSafely();
@@ -830,6 +924,7 @@ function sendToRenderer(channel, payload) {
 
 function stopWorker() {
   if (worker && !worker.killed) {
+    appLog.info('采集', '停止采集子进程', { pid: worker.pid });
     worker.kill('SIGTERM');
     worker = null;
   }
@@ -839,13 +934,21 @@ function startWorker(args) {
   expectedExit = false;   // P1-3：新一轮采集开始，之后的 worker 退出不再是“预期内”
   lastAlarmLevel = 0;     // 每次启动采集重置蜂鸣边沿：停止瞬间若正处红色，重启后仍能重新响
   stopWorker();
+  appLog.info('采集', '启动采集子进程', { args: (args || []).join(' ') });
   // 阶段 1：spawn + stdout 行解析交给 core/worker-manager.js；业务分发原样保留在回调中。
   worker = workerManager.spawnWorker(args, {
     onLine: msg => {
       if (msg.type === 'status') {
+        // 阶段 3：连接事件留痕（连接/断开都是现场排障的关键节点）。
+        appLog.info('采集', msg.connected ? '数据源已连接' : '数据源已断开', {
+          port: msg.port, msg: msg.msg
+        });
         fanController.onSourceStatus(!!msg.connected);  // 数据源在线/离线通知
         if (!msg.connected) lastAlarmLevel = 0;          // 断开后重置蜂鸣边沿
       }
+      // 阶段 3：worker 主动上报的 error / warn 留痕；data 帧刻意不记（1Hz 太吵）。
+      if (msg.type === 'error') appLog.error('采集', 'worker 上报错误', { msg: msg.msg });
+      if (msg.type === 'warn') appLog.warn('采集', 'worker 上报告警', { msg: msg.msg, level: msg.level, miss: msg.miss });
       if (msg.type === 'data' && msg.data) {
         // 判级唯一真源：按用户配置的阈值判级，覆盖设备上报 level
         const g = gradeByVoltage(msg.data.value, alarmLevels(alarmConfig));
@@ -862,15 +965,18 @@ function startWorker(args) {
       sendToRenderer(CH.WORKER_MESSAGE, msg);
     },
     onParseError: line => {
+      appLog.warn('采集', 'worker 消息解析失败', { line: line });
       sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '消息解析失败：' + line });
     },
     onStderr: text => {
+      appLog.error('采集', 'worker stderr', { text: text.trim() });
       sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '[worker] ' + text.trim() });
     },
     onExit: code => {
       // P1-6 worker 重启竞态：仅当退出的正是当前全局引用指向的进程时才处理。
       // 旧进程 exit 不得清空已被新进程替换的 worker 引用，也不得误触发风机数据源中断。
       if (!worker || worker.pid !== exitedPid) return;
+      appLog.info('采集', '采集子进程退出', { code: code, expected: expectedExit });
       // P1-3：仅“意外退出”才当作数据源中断。主动停止时 stopFanSafely() 已置 expectedExit=true，
       // 此处跳过 onSourceStatus(false)，避免重启 5s 定时器 → 6 秒后误报 DATA_TIMEOUT/FAULT。
       if (!expectedExit) fanController.onSourceStatus(false);
@@ -907,10 +1013,15 @@ ipcMain.on(CH.LIST_PORTS, () => {
 ipcMain.handle(CH.SENSOR_TCP_TEST, (e, cfg) => probeSensorTcp(cfg));
 
 function handleStartSession(e, cfg) {
+  appLog.info('采集', '开始采集', {
+    mock: !!cfg.mock, connType: cfg.connType, saveCsv: !!cfg.saveCsv
+  });
   if (cfg.saveCsv) openCsv(); else closeCsv();
   // 连接参数随每次开始采集写盘，重启后界面自动回显（ESD-CONFIG/connection-config.json）。
   // 模拟模式（cfg.mock）不保存，避免把演示参数写进真实连接配置。
-  if (!cfg.mock) { try { saveConnConfig(cfg); } catch (e2) {} }
+  if (!cfg.mock) { try { saveConnConfig(cfg); } catch (e2) {
+    appLog.error('配置', '保存连接配置抛异常', { error: e2.message });
+  } }
   // 新会话一律复位到「自动 + 待机」，并修好上次停止采集留下的执行器/轮询/退出锁。
   resetFanForNewSession();
   let args;
@@ -929,10 +1040,14 @@ function handleStartSession(e, cfg) {
   startWorker(args);
 }
 function handleStopSession() {
+  appLog.info('采集', '停止采集');
   stopWorker();
   stopFanSafely();   // 先写安全停机事件行，再关文件
   const done = closeCsv();   // P2-1：回传最终计数
-  if (done) sendToRenderer(CH.WORKER_MESSAGE, Object.assign({ type: 'csv-done' }, done));
+  if (done) {
+    appLog.info('CSV', '采集文件已关闭', { file: done.file, count: done.count });
+    sendToRenderer(CH.WORKER_MESSAGE, Object.assign({ type: 'csv-done' }, done));
+  }
 }
 ipcMain.on(CH.START, handleStartSession);
 ipcMain.on(CH.STOP, handleStopSession);
@@ -965,6 +1080,7 @@ function ensureFanControllable() {
     fanController.transport = fanTransport;
     fanController.shutdownDone = false;   // 让退出时的安全停机帧能正常发出
     rebuilt = true;
+    appLog.info('风机', '手动指令前重建执行器并清 shutdownDone');
   }
   if (hwPollTimer == null) startHardwarePolling();   // 恢复补发与对账驱动
   if (rebuilt) {
@@ -976,6 +1092,7 @@ function ensureFanControllable() {
 }
 
 ipcMain.on(CH.FAN_SET_MODE, (e, mode) => {
+  appLog.info('风机', '用户切模式', { mode: mode });
   ensureFanControllable();   // 停止采集后执行器已销毁，先恢复链路与补发轮询
   const hadJog = testHoldOn;   // 切模式前是否处于「点动试开」（硬件实际闭合）
   clearTestHold();   // 切模式后不再豁免点动，允许对账纠正遗留闭合
@@ -995,6 +1112,7 @@ ipcMain.on(CH.FAN_SET_MODE, (e, mode) => {
   broadcastFanState(st);
 });
 ipcMain.on(CH.FAN_TEST, (e, action) => {
+  appLog.info('风机', '用户点动', { action: action });
   ensureFanControllable();   // 停止采集后执行器已销毁，先恢复链路与补发轮询
   const result = fanController.test(action);
   // 点动是瞬时动作、不改变状态机 state；用 testHoldOn 标记豁免，避免对账把点动开的风机立刻停掉。
@@ -1029,12 +1147,16 @@ ipcMain.handle(CH.FAN_THRESHOLD_GET, () => {
 function saveFanThreshold(cfg) {
   fanThresholdConfig = normalizeFanThresholdConfig(cfg);
   syncFanThresholdsToController();
+  appLog.info('配置', '保存风机阈值', {
+    startV: fanThresholdConfig.startV, stopV: fanThresholdConfig.stopV, manualSet: fanThresholdConfig.manualSet
+  });
   // 无论跟随/手动都写盘：跟随模式也要记住 manualSet=false，避免下次误判为已手改。
   try {
     const p = fanThresholdConfigPath();
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(fanThresholdConfig, null, 2), 'utf8');
   } catch (err) {
+    appLog.error('配置', '保存风机阈值失败', { error: err.message });
     sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '保存风机阈值失败：' + err.message });
   }
   broadcastFanThresholdConfig();
@@ -1072,6 +1194,7 @@ ipcMain.handle(CH.FAN_RELAY_TEST, async (e, cfg) => {
       if (iv) clearInterval(iv);
       if (timer) clearTimeout(timer);
       if (probe && typeof probe.destroy === 'function') probe.destroy();
+      appLog.info('配置', '继电器测试连接', { ok: !!ok, host: c.host, port: c.port, msg: msg });
       resolve({ ok: !!ok, msg: msg });
     };
     timer = setTimeout(() => {
@@ -1093,11 +1216,15 @@ ipcMain.handle(CH.ALARM_GET_CONFIG, () => { return alarmConfig; });
 ipcMain.on(CH.ALARM_SET_CONFIG, (e, cfg) => {
   applyAlarmConfig(cfg, true);
   lastAlarmLevel = 0;   // 阈值变更可能改变等级，重置边沿避免误响/漏响
+  appLog.info('配置', '保存报警配置', {
+    beep: alarmConfig.beep, t1: alarmConfig.t1, t2: alarmConfig.t2, t3: alarmConfig.t3
+  });
   try {
     const p = alarmConfigPath();
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(alarmConfig, null, 2), 'utf8');
   } catch (err) {
+    appLog.error('配置', '保存报警配置失败', { error: err.message });
     sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '保存报警配置失败：' + err.message });
   }
 });
@@ -1230,6 +1357,14 @@ if (!gotLock) {
 
 if (gotLock) {
   app.whenReady().then(() => {
+    // 阶段 3：启动留痕（版本号 + 数据目录 + 是否打包），现场排查先看这一行。
+    appLog.info('生命周期', '应用启动', {
+      version: app.getVersion(),
+      packaged: app.isPackaged,
+      dataRoot: dataRoot(),
+      electron: process.versions.electron,
+      node: process.versions.node
+    });
     // screen 模块只能在 app ready 之后访问；悬浮球 DPI 参数与显示器变化监听都在这里初始化。
     recomputeFloatMetrics();
     screen.on('display-metrics-changed', onDisplayMetricsChanged);
@@ -1245,6 +1380,7 @@ if (gotLock) {
 // 主窗口关闭只是隐藏、悬浮球常驻，正常情况下不会触发；兜底处理异常路径。
 app.on('window-all-closed', () => {
   if (quitting) return;
+  appLog.info('生命周期', 'window-all-closed（兜底退出）');
   stopWorker();
   closeCsv();
   stopFanSafely();
@@ -1253,6 +1389,7 @@ app.on('window-all-closed', () => {
 // 任何退出路径（含系统关机、Cmd+Q）都放行窗口关闭并清理采集资源
 app.on('before-quit', () => {
   quitting = true;
+  appLog.info('生命周期', '退出前清理', { fanState: fanController ? fanController.getState().state : '' });
   if (tray) { tray.destroy(); tray = null; }
   stopWorker();
   closeCsv();
