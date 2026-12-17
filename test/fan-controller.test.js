@@ -209,8 +209,33 @@ test('数据源恢复 → 解除 FAULT 闭锁', () => {
   assert.equal(ctrl.alarm, null);
 });
 
-// 白盒注入失败型 FAULT：onFrame 的 START_PENDING 分支在 _command 硬失败进 FAULT 后
-// 仍会覆盖为 ON（见“已知问题”测试），故这里直接注入 FAULT 态，单独验证自愈分支。
+// ---------- 硬失败闭锁（风险 #6 回归） ----------
+test('START_PENDING 指令硬失败 → 保持 FAULT，不被覆盖为 ON', () => {
+  const clock = fakeClock();
+  // ready=true 但 fail=true：isReady() 为真 → 不是软失败，重试后硬失败进 FAULT。
+  const { ctrl, transport } = makeCtrl({ clock, transport: fakeTransport({ ready: true, fail: true }) });
+  frame(ctrl, clock, 1600, 3);
+  clock.advance(100);
+  frame(ctrl, clock, 1600, 3);   // 启动帧硬失败
+  assert.equal(ctrl.state, 'FAULT');
+  assert.equal(ctrl.alarm && ctrl.alarm.type, 'COMMAND_FAILED');
+});
+
+test('STOP_PENDING 指令硬失败 → 保持 FAULT，不被覆盖为 OFF', () => {
+  const clock = fakeClock();
+  const transport = fakeTransport();
+  const { ctrl } = makeCtrl({ clock, transport });
+  frame(ctrl, clock, 1600, 3);
+  clock.advance(100);
+  frame(ctrl, clock, 1600, 3);   // ON
+  transport.fail = true;         // 之后停机帧硬失败（ready 仍 true）
+  frame(ctrl, clock, 1000, 0);   // 进入 STOP_PENDING
+  clock.advance(300);
+  frame(ctrl, clock, 1000, 0);   // 停机帧硬失败
+  assert.equal(ctrl.state, 'FAULT');
+});
+
+// 白盒注入失败型 FAULT：单独验证自愈逻辑本身（与上面的闭锁回归互补）。
 function enterCommandFailedFault(ctrl, clock) {
   ctrl.sourceConnected = true;
   ctrl.state = 'FAULT';

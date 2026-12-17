@@ -374,6 +374,9 @@ class FanController {
             this._emit('FAN_CMD_DEFERRED', '风机链路重连中，启动指令延后重发');
             break;
           }
+          // 风险 #6：硬失败（非软失败）时 _command 已进入 FAULT 闭锁，
+          // 此处不得再 _setState('ON') 覆盖，否则"指令失败即闭锁"语义被破坏。
+          if (r && r.ok === false) break;
           this.pendingSince = null;
           this._setState('ON', reason);
           this.onSince = now;
@@ -404,6 +407,8 @@ class FanController {
             this._emit('FAN_CMD_DEFERRED', '风机链路重连中，停止指令延后重发');
             break;
           }
+          // 风险 #6：硬失败时 _command 已进入 FAULT，不得再覆盖为 OFF。
+          if (r && r.ok === false) break;
           this.pendingSince = null;
           this._setState('OFF', reason);
           this.onSince = null;
