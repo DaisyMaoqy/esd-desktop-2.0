@@ -18,6 +18,13 @@ const { probeSensorTcp } = require('./src/sensor-tcp-probe.js');
 // 阶段 1：数据路径集中到 core/paths.js（工厂注入 app/execPath，纯搬移）。
 const { createPaths } = require('./core/paths.js');
 const appPaths = createPaths(app, process.execPath);
+// 阶段 1：5 套配置的默认值/normalize/读取集中到 core/config-store.js（纯搬移）。
+const {
+  DEFAULT_CONN_CONFIG, DEFAULT_ALARM_CONFIG, ALARM_V_MAX,
+  DEFAULT_FAN_THRESHOLD, DEFAULT_FAN_RELAY,
+  normalizeConnConfig, normalizeAlarmConfig, normalizeFanThresholdConfig,
+  normalizeFanRelayConfig, normalizeFloatView, readJsonConfig
+} = require('./core/config-store.js');
 
 let win = null;
 let worker = null;
@@ -104,17 +111,16 @@ const FLOAT_ASPECT = FLOAT_PHYS_W / FLOAT_PHYS_H;
 const FLOAT_MAX_USER_SCALE = 4 / 3;   // 最多在占比基准上再放大 1/3
 let floatDipW = FLOAT_PHYS_W, floatDipH = FLOAT_PHYS_H, floatBaseW = FLOAT_PHYS_W;
 let floatZoom = 1, floatScale = 1, floatUserScale = 1;
-const FLOAT_VIEW_CFG = 'float-view-config.json';
 function floatViewCfgPath(){ return appPaths.floatViewConfigPath(); }
 function loadFloatUserScale(){
-  try {
-    const p = floatViewCfgPath();
-    if (fs.existsSync(p)) {
-      const s = Number(JSON.parse(fs.readFileSync(p, 'utf8')).userScale);
-      if (Number.isFinite(s)) return Math.max(1, Math.min(FLOAT_MAX_USER_SCALE, s));
-    }
-  } catch (e) {}
-  return 1;
+  // 阶段 1：改用统一 readJsonConfig，并补齐 float-view 缺失的 legacy 回退。
+  const cfg = readJsonConfig(
+    floatViewCfgPath(),
+    appPaths.legacyConfigPath(appPaths.FILES.floatView),
+    o => normalizeFloatView(o, FLOAT_MAX_USER_SCALE),
+    { userScale: 1 }
+  );
+  return cfg.userScale;
 }
 function saveFloatUserScale(s){
   try {
@@ -148,35 +154,19 @@ function legacyRoot() { return appPaths.legacyRoot(); }
 // 顶部连接区（连接类型/服务器IP/端口/从站/轮询/CSV/串口/波特率）此前不保存，
 // 重启后全部回到界面默认值。现在「开始采集」时随本次使用的参数写盘，
 // 下次启动自动回显；广播 conn-config 供主界面回填与后续会话同步。
-const DEFAULT_CONN_CONFIG = {
-  connType: 'tcp', tcpHost: '192.168.1.233', tcpPort: 4001,
-  port: '', baud: 115200, slave: 1, interval: 1000, saveCsv: false
-};
 function connectionConfigPath() {
   return appPaths.connectionConfigPath();
 }
-function normalizeConnConfig(src) {
-  const s = src && typeof src === 'object' ? src : {};
-  const cfg = { ...DEFAULT_CONN_CONFIG };
-  if (s.connType === 'serial' || s.connType === 'tcp') cfg.connType = s.connType;
-  if (typeof s.tcpHost === 'string' && s.tcpHost.trim()) cfg.tcpHost = s.tcpHost.trim();
-  if (Number.isFinite(s.tcpPort) && s.tcpPort >= 1 && s.tcpPort <= 65535) cfg.tcpPort = Math.round(s.tcpPort);
-  if (typeof s.port === 'string') cfg.port = s.port;
-  if (Number.isFinite(s.baud) && s.baud > 0) cfg.baud = Math.round(s.baud);
-  if (Number.isFinite(s.slave) && s.slave >= 1 && s.slave <= 15) cfg.slave = Math.round(s.slave);
-  if (Number.isFinite(s.interval) && s.interval >= 200) cfg.interval = Math.round(s.interval);
-  if (typeof s.saveCsv === 'boolean') cfg.saveCsv = s.saveCsv;
-  return cfg;
+let connConfig = loadConnConfig();
+function loadConnConfig() {
+  // 阶段 1：改用统一 readJsonConfig（原 conn 已有 legacy 回退，行为一致）。
+  return readJsonConfig(
+    connectionConfigPath(),
+    path.join(legacyRoot(), 'ESD-CONFIG', 'connection-config.json'),
+    normalizeConnConfig,
+    DEFAULT_CONN_CONFIG
+  );
 }
-let connConfig = (function loadConnConfig() {
-  try {
-    const p = connectionConfigPath();
-    const legacy = path.join(legacyRoot(), 'ESD-CONFIG', 'connection-config.json');
-    const src = fs.existsSync(p) ? p : (fs.existsSync(legacy) ? legacy : null);
-    if (src) return normalizeConnConfig(JSON.parse(fs.readFileSync(src, 'utf8')));
-  } catch (e) {}
-  return { ...DEFAULT_CONN_CONFIG };
-})();
 function broadcastConnConfig() {
   sendToRenderer('conn-config', connConfig);
 }
@@ -266,43 +256,20 @@ function writeFanEventRow(state, event) {
 // 打包后放 exe 同级的 ESD-CONFIG 目录；开发时放项目根目录。
 // 阈值同时用于判级（gradeByVoltage）与风机启动线（fanController.config.startV），
 // 保证"红色阈值 = 风机触发线"这一 2.0 语义在阈值可配置后依然成立。
-const DEFAULT_ALARM_CONFIG = { beep: true, t1: 500, t2: 1000, t3: 1500 };
-
 function alarmConfigPath() {
   return appPaths.alarmConfigPath();
 }
 
-const ALARM_V_MAX = 3000;   // P2-8：±3000V 量程上限（与弧形色带 ARC_MAX_V 一致）
-function normalizeAlarmConfig(o) {
-  const src = o && typeof o === 'object' ? o : {};
-  // P2-8：后端兜底 clamp 到 [1, 3000]，防止越过量程导致红色永不出现/色带消失仍提示保存成功
-  const positive = (v, d) => (Number.isFinite(v) && v > 0 ? Math.min(ALARM_V_MAX, Math.round(v)) : d);
-  const cfg = {
-    beep: typeof src.beep === 'boolean' ? src.beep : DEFAULT_ALARM_CONFIG.beep,
-    t1: positive(src.t1, DEFAULT_ALARM_CONFIG.t1),
-    t2: positive(src.t2, DEFAULT_ALARM_CONFIG.t2),
-    t3: positive(src.t3, DEFAULT_ALARM_CONFIG.t3)
-  };
-  // 保证 t1 < t2 < t3；再对上界向下收敛，保持严格递增（阈值同时是风机启动线，须 ≤3000）
-  if (cfg.t2 <= cfg.t1) cfg.t2 = cfg.t1 + 1;
-  if (cfg.t3 <= cfg.t2) cfg.t3 = cfg.t2 + 1;
-  if (cfg.t3 > ALARM_V_MAX) cfg.t3 = ALARM_V_MAX;
-  if (cfg.t2 >= cfg.t3) cfg.t2 = cfg.t3 - 1;
-  if (cfg.t1 >= cfg.t2) cfg.t1 = cfg.t2 - 1;
-  return cfg;
+let alarmConfig = loadAlarmConfig();
+function loadAlarmConfig() {
+  // 阶段 1：改用统一 readJsonConfig（原 alarm 已有 legacy 回退，行为一致）。
+  return readJsonConfig(
+    alarmConfigPath(),
+    path.join(legacyRoot(), 'ESD-CONFIG', 'alarm-config.json'),
+    normalizeAlarmConfig,
+    DEFAULT_ALARM_CONFIG
+  );
 }
-
-let alarmConfig = (function loadAlarmConfig() {
-  try {
-    const p = alarmConfigPath();
-    const legacy = path.join(legacyRoot(), 'ESD-CONFIG', 'alarm-config.json');
-    // P2-16：迁到 userData 后，若新位置尚无配置，回退读取 exe 同级的旧配置，
-    // 保证用户此前保存的阈值/蜂鸣开关在升级后不丢失（首次保存时即写入新位置）。
-    const src = fs.existsSync(p) ? p : (fs.existsSync(legacy) ? legacy : null);
-    if (src) return normalizeAlarmConfig(JSON.parse(fs.readFileSync(src, 'utf8')));
-  } catch (e) {}
-  return { ...DEFAULT_ALARM_CONFIG };
-})();
 
 // 上一帧报警等级，用于蜂鸣边沿触发（主进程判级，故边沿状态也在主进程维护）
 let lastAlarmLevel = 0;
@@ -318,26 +285,19 @@ function alarmLevels(cfg) {
 // ---------- 风机阈值配置（启动线/停止线可独立配置） ----------
 // manualSet=false（默认）：启动线跟随报警红色阈值 t3、停止线按 t3 派生；
 // manualSet=true：一旦用户在界面手改过风机阈值，即脱离 t3 独立保存，互不影响。
-const DEFAULT_FAN_THRESHOLD = { startV: 1500, stopV: 1200, manualSet: false };
 function fanThresholdConfigPath() {
   return appPaths.fanThresholdConfigPath();
 }
-/** 归一化并校验：1 <= stopV < startV <= 3000。 */
-function normalizeFanThresholdConfig(o) {
-  const src = o && typeof o === 'object' ? o : {};
-  const clamp = (v, d) => (Number.isFinite(v) && v > 0 ? Math.min(ALARM_V_MAX, Math.round(v)) : d);
-  let startV = clamp(src.startV, DEFAULT_FAN_THRESHOLD.startV);
-  let stopV = clamp(src.stopV, DEFAULT_FAN_THRESHOLD.stopV);
-  if (stopV >= startV) stopV = Math.max(1, startV - 1);   // 保持停止线严格小于启动线
-  return { startV: startV, stopV: stopV, manualSet: !!src.manualSet };
+let fanThresholdConfig = loadFanThresholdConfig();
+function loadFanThresholdConfig() {
+  // 阶段 1：改用统一 readJsonConfig，并补齐 fan-threshold 缺失的 legacy 回退。
+  return readJsonConfig(
+    fanThresholdConfigPath(),
+    path.join(legacyRoot(), 'ESD-CONFIG', 'fan-threshold-config.json'),
+    normalizeFanThresholdConfig,
+    DEFAULT_FAN_THRESHOLD
+  );
 }
-let fanThresholdConfig = (function loadFanThresholdConfig() {
-  try {
-    const p = fanThresholdConfigPath();
-    if (fs.existsSync(p)) return normalizeFanThresholdConfig(JSON.parse(fs.readFileSync(p, 'utf8')));
-  } catch (e) {}
-  return { ...DEFAULT_FAN_THRESHOLD };
-})();
 
 /** 把当前生效的风机阈值写入状态机：跟随模式用 t3 派生，手动模式用独立值。 */
 function syncFanThresholdsToController() {
@@ -392,37 +352,19 @@ function broadcastFanState(state) {
 
 // ---------- 风机继电器配置（ESD-CONFIG/fan-relay-config.json） ----------
 // enabled=true 用真实 TCP 继电器执行器；false 回退到模拟执行器（无硬件也能演示）。
-const DEFAULT_FAN_RELAY = {
-  enabled: true, host: '192.168.1.233', port: 3022,
-  slaveId: 1, doIndex: 1, connectTimeout: 3000, reconnectMs: 5000,
-  invertLogic: true   // 现场风机接继电器常闭触点：逻辑开→发断开帧、逻辑关→发闭合帧
-};
 function fanRelayConfigPath() {
   return appPaths.fanRelayConfigPath();
 }
-/** 归一化继电器配置；非法字段回退默认，保证界面填错也不会写坏配置。 */
-function normalizeFanRelayConfig(src) {
-  const cfg = { ...DEFAULT_FAN_RELAY };
-  const s = src && typeof src === 'object' ? src : {};
-  if (typeof s.enabled === 'boolean') cfg.enabled = s.enabled;
-  if (typeof s.host === 'string' && s.host.trim()) cfg.host = s.host.trim();
-  if (Number.isFinite(s.port) && s.port > 0 && s.port <= 65535) cfg.port = Math.round(s.port);
-  if (Number.isFinite(s.slaveId) && s.slaveId > 0 && s.slaveId <= 255) cfg.slaveId = Math.round(s.slaveId) & 0xFF;
-  if (Number.isFinite(s.doIndex) && s.doIndex >= 1 && s.doIndex <= 4) cfg.doIndex = Math.round(s.doIndex);
-  if (Number.isFinite(s.connectTimeout) && s.connectTimeout > 0) cfg.connectTimeout = Math.round(s.connectTimeout);
-  if (Number.isFinite(s.reconnectMs) && s.reconnectMs > 0) cfg.reconnectMs = Math.round(s.reconnectMs);
-  if (typeof s.invertLogic === 'boolean') cfg.invertLogic = s.invertLogic;
-  return cfg;
+let fanRelayConfig = loadFanRelayConfig();
+function loadFanRelayConfig() {
+  // 阶段 1：改用统一 readJsonConfig，并补齐 fan-relay 缺失的 legacy 回退。
+  return readJsonConfig(
+    fanRelayConfigPath(),
+    path.join(legacyRoot(), 'ESD-CONFIG', 'fan-relay-config.json'),
+    normalizeFanRelayConfig,
+    DEFAULT_FAN_RELAY
+  );
 }
-let fanRelayConfig = (function loadFanRelayConfig() {
-  try {
-    const p = fanRelayConfigPath();
-    if (fs.existsSync(p)) return normalizeFanRelayConfig(JSON.parse(fs.readFileSync(p, 'utf8')));
-  } catch (e) {
-    // 配置损坏时回退默认值，不影响启动
-  }
-  return { ...DEFAULT_FAN_RELAY };
-})();
 
 /** 按配置创建执行器：enabled=true 用 TCP 继电器，否则用模拟执行器。 */
 function createFanTransport(cfg) {
