@@ -233,6 +233,16 @@ setInterval(()=>{$('clock').textContent=new Date().toLocaleString('zh-CN',{hour1
 // ---------- 与 Electron 主进程通信 ----------
 const api = window.esdApi;
 if(api){
+  // 阶段 3：页脚显示版本号（invoke 必须消费返回值，否则拿不到版本）。
+  // 失败静默：版本号只是辅助信息，取不到不影响任何功能。
+  if(api.getAppVersion){
+    api.getAppVersion().then(info => {
+      const el = $('appVersion');
+      if(!el || !info || !info.version) return;
+      el.textContent = '· v' + info.version + (info.packaged ? '' : '（开发模式）');
+      el.title = '版本 ' + info.version + ' · Electron ' + (info.electron || '?') + ' · Node ' + (info.node || '?');
+    }).catch(() => {});
+  }
   api.onPorts(ports=>{
     const sel=$('port'); const cur=sel.value;
     sel.innerHTML='<option value="">-- 选择串口 --</option>'+ports.map(p=>

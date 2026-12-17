@@ -19,6 +19,7 @@ const CH = Object.freeze({
   // ---- 通用 / 布局 ----
   UI_FIT_ZOOM: 'ui-fit-zoom',
   LAYOUT_MODE: 'layout-mode',
+  APP_VERSION: 'app-version',            // 阶段 3：请求(invoke/handle)，供界面「关于」显示版本号
 
   // ---- 串口 / 采集子进程 ----
   LIST_PORTS: 'list-ports',

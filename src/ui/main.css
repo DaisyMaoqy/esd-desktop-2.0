@@ -167,6 +167,9 @@
   .chart{width:100%;height:calc(100% - 28px)}
 
   .foot{flex:none;text-align:center;font-size:10.5px;color:var(--txt-dim)}
+  /* 阶段 3：版本号与协议说明同行显示，缩小字号并留间距，不改变页脚高度与居中 */
+  #appVersion{margin-left:10px;opacity:.75}
+  #appVersion:empty{display:none}
 
   /* 报警设置按钮 + 弹层 */
   .btn.setting{border-color:var(--amber);background:rgba(255,210,63,.10);color:#ffe9a8}

@@ -989,6 +989,15 @@ function startWorker(args) {
 }
 
 // ---------- IPC ----------
+// 阶段 3：版本信息（界面「关于」用）。app.getVersion() 读 package.json 的 version，
+// 是唯一真源——发版只需改 package.json，界面与日志自动跟随，不会出现两处版本号不一致。
+ipcMain.handle(CH.APP_VERSION, () => ({
+  version: app.getVersion(),
+  electron: process.versions.electron,
+  node: process.versions.node,
+  packaged: app.isPackaged
+}));
+
 // 方案 A 收敛保险：渲染层 resize 时通知主进程按「当前内容区绝对尺寸」重算 zoom。
 // 直接用 fitZoomToWindow()（幂等），不用「当前 zoom × 视口比值」增量式公式：
 // setZoomFactor 后渲染层视口更新有延迟，连续 resize 会被重复乘系数导致 zoom 发散。

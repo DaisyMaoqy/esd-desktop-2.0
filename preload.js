@@ -65,5 +65,7 @@ contextBridge.exposeInMainWorld('esdApi', {
   // 主世界 resize 回报真实 CSS 视口（须由主世界脚本调用）
   reportViewport: (iw, ih) => ipcRenderer.send(CH.UI_FIT_ZOOM, { iw, ih }),
   // 双模式布局推送
-  onLayoutMode: callback => ipcRenderer.on(CH.LAYOUT_MODE, (e, mode) => callback(mode))
+  onLayoutMode: callback => ipcRenderer.on(CH.LAYOUT_MODE, (e, mode) => callback(mode)),
+  // 阶段 3：版本信息（invoke/handle 配对），供界面显示版本号
+  getAppVersion: () => ipcRenderer.invoke(CH.APP_VERSION)
 });
