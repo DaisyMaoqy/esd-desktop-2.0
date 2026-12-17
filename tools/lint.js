@@ -21,6 +21,8 @@ const ROOT = path.join(__dirname, '..');
 const targets = [
   { dir: ROOT, pattern: /^(main|preload)\.js$/ },
   { dir: path.join(ROOT, 'src'), pattern: /\.js$/ },
+  { dir: path.join(ROOT, 'src', 'ui'), pattern: /\.js$/ },   // 阶段 2：前端抽离出的 UI 模块
+  { dir: path.join(ROOT, 'shared'), pattern: /\.js$/ },      // 阶段 2：IPC 频道唯一真源
   { dir: path.join(ROOT, 'test'), pattern: /\.test\.js$/ },
   { dir: path.join(ROOT, 'tools'), pattern: /\.js$/ }
 ];

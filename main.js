@@ -8,6 +8,8 @@
 const { app, BrowserWindow, ipcMain, screen, Menu, Tray } = require('electron');
 const path = require('path');
 const fs = require('fs');
+// 阶段 2：IPC 频道唯一真源，main / preload / float-preload 三处共用，禁止再写频道字符串字面量。
+const { CH, LEGACY } = require('./shared/ipc-channels.js');
 const esdRules = require('./src/esd-rules.js');           // 判级唯一真源
 const { gradeByVoltage, deriveFanStopV } = esdRules;
 const { FanController } = require('./src/fan-controller.js');
@@ -45,7 +47,7 @@ const fanReconcile = require('./core/fan-reconcile.js');
 const { createCsvStore } = require('./core/csv-store.js');
 const csvStore = createCsvStore({
   csvDir: () => appPaths.csvDir(),
-  onMessage: m => sendToRenderer('worker-message', m),
+  onMessage: m => sendToRenderer(CH.WORKER_MESSAGE, m),
   getFanState: () => (fanController ? fanController.getState() : null)
 });
 
@@ -116,7 +118,7 @@ function broadcastLayoutMode(){
   const aspect = (cw > 0 && ch > 0) ? cw / ch : DESIGN_ASPECT;
   const full = win.isMaximized() || win.isFullScreen();
   const dynamic = full && aspect <= MAX_DYNAMIC_ASPECT;
-  win.webContents.send('layout-mode', { dynamic, full, aspect });
+  win.webContents.send(CH.LAYOUT_MODE, { dynamic, full, aspect });
 }
 
 // 悬浮球「占比自适应」：与主窗保持设计时的相对比例（FLOAT_PHYS_W/MAIN_PHYS_W ≈ 14.7%），
@@ -191,7 +193,7 @@ function loadConnConfig() {
   );
 }
 function broadcastConnConfig() {
-  sendToRenderer('conn-config', connConfig);
+  sendToRenderer(CH.CONN_CONFIG, connConfig);
 }
 function saveConnConfig(cfg) {
   connConfig = normalizeConnConfig(cfg);
@@ -200,7 +202,7 @@ function saveConnConfig(cfg) {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(connConfig, null, 2), 'utf8');
   } catch (err) {
-    sendToRenderer('worker-message', { type: 'error', msg: '保存连接配置失败：' + err.message });
+    sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '保存连接配置失败：' + err.message });
   }
   broadcastConnConfig();
 }
@@ -285,7 +287,7 @@ function applyAlarmConfig(cfg, broadcast) {
 }
 
 function broadcastFanThresholdConfig() {
-  sendToRenderer('fan-threshold-config', {
+  sendToRenderer(CH.FAN_THRESHOLD_CONFIG, {
     startV: fanController.config.startV,
     stopV: fanController.config.stopV,
     manualSet: fanThresholdConfig.manualSet
@@ -293,7 +295,7 @@ function broadcastFanThresholdConfig() {
 }
 
 function broadcastAlarmConfig() {
-  broadcaster.toBoth('alarm-config', 'float-alarm-config', alarmConfig);
+  broadcaster.toBoth(CH.ALARM_CONFIG, CH.FLOAT_ALARM_CONFIG, alarmConfig);
 }
 
 // ---------- 离子风机联动（模拟验证版） ----------
@@ -305,7 +307,7 @@ let testHoldOn = false;
 // 附带 jogHold 让界面如实显示「点动试开中」，避免强关模式下风机实转却显示强制关闭。
 function broadcastFanState(state) {
   const s = Object.assign({}, state, { jogHold: testHoldOn });
-  broadcaster.toBoth('fan-state', 'float-fan-state', s);
+  broadcaster.toBoth(CH.FAN_STATE, CH.FLOAT_FAN_STATE, s);
 }
 
 // ---------- 风机继电器配置（ESD-CONFIG/fan-relay-config.json） ----------
@@ -336,11 +338,11 @@ function createFanTransport(cfg) {
       connectTimeout: cfg.connectTimeout,
       reconnectMs: cfg.reconnectMs,
       logDir: path.join(dataRoot(), 'ESD-FanLog'),
-      onCommandLog: entry => { sendToRenderer('fan-command', entry); }
+      onCommandLog: entry => { sendToRenderer(CH.FAN_COMMAND, entry); }
     });
     // 用 'log' 而非 'status'：渲染层把 status 当连接态处理（读 msg.connected），
     // 不带 connected 的 status 会把「连接中…」误打回「未连接」，造成按钮状态抖动。
-    sendToRenderer('worker-message', {
+    sendToRenderer(CH.WORKER_MESSAGE, {
       type: 'log',
       msg: '风机执行器：TCP 继电器 ' + cfg.host + ':' + cfg.port + ' DO' + cfg.doIndex
     });
@@ -348,7 +350,7 @@ function createFanTransport(cfg) {
   }
   return new MockFanTransport({
     logDir: path.join(dataRoot(), 'ESD-FanLog'),
-    onCommandLog: entry => { sendToRenderer('fan-command', entry); }
+    onCommandLog: entry => { sendToRenderer(CH.FAN_COMMAND, entry); }
   });
 }
 
@@ -437,7 +439,7 @@ function resetFanForNewSession() {
   refreshHwExpected();   // 旧快照的 expectedOn 还是点动保持时的 true，立即刷新
   broadcastFanState(r.state);
   if (jogHold || r.wasOn) {
-    sendToRenderer('worker-message', {
+    sendToRenderer(CH.WORKER_MESSAGE, {
       type: 'log', msg: jogHold
         ? '新一轮采集：已清除点动保持并复位为自动待机，硬件已当场对齐'
         : '风机联动已从上一会话的开启态复位为自动待机，硬件状态由 1Hz 对账校准'
@@ -461,7 +463,7 @@ function applyFanRelayConfig(cfg) {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(fanRelayConfig, null, 2), 'utf8');
   } catch (err) {
-    sendToRenderer('worker-message', { type: 'error', msg: '保存继电器配置失败：' + err.message });
+    sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '保存继电器配置失败：' + err.message });
   }
   // 5) 广播新配置与状态（simulated 标志随之刷新）
   clearTestHold();
@@ -471,7 +473,7 @@ function applyFanRelayConfig(cfg) {
 }
 
 function broadcastFanRelayConfig() {
-  sendToRenderer('fan-relay-config', fanRelayConfig);
+  sendToRenderer(CH.FAN_RELAY_CONFIG, fanRelayConfig);
 }
 
 // ---------- 硬件状态反馈与对账 ----------
@@ -505,7 +507,7 @@ function manualPending() {
 /** 广播硬件状态给主界面和悬浮球。 */
 function broadcastFanHardware(hw) {
   lastHwSnapshot = hw;
-  broadcaster.toBoth('fan-hardware-status', 'float-fan-hardware', hw);
+  broadcaster.toBoth(CH.FAN_HARDWARE_STATUS, CH.FLOAT_FAN_HARDWARE, hw);
 }
 
 /** 点动豁免变化/会话复位后，立即刷新硬件快照的期望值并重算 mismatch，
@@ -538,7 +540,7 @@ function reconcileHardware(hw) {
   let r = null;
   try { r = fanTransport.turnOff('硬件对账：软件待机但风机实际闭合，自动补发停机'); } catch (e) {}
   const ok = !!(r && r.ok);
-  sendToRenderer('worker-message', {
+  sendToRenderer(CH.WORKER_MESSAGE, {
     // 成功提示用 'log' 而非 'status'：不带 connected 的 status 会被界面当成"连接断开"，
     // 把连接态打回 idle（start/stop 按钮错乱、强开/强关被误恢复显示）。失败仍走 error 提示条。
     type: ok ? 'log' : 'error',
@@ -568,7 +570,7 @@ function reconcileStartHardware(hw) {
   let r = null;
   try { r = fanTransport.turnOn('硬件对账：软件期望开机但风机实际断开，自动补发开机'); } catch (e) {}
   const ok = !!(r && r.ok);
-  sendToRenderer('worker-message', {
+  sendToRenderer(CH.WORKER_MESSAGE, {
     // 同补停：成功走 log 避免误改连接态；失败走 error 提示条。
     type: ok ? 'log' : 'error',
     msg: ok ? '⚠ 检测到风机实际未启动（界面期望开机），已自动补发开机帧，若仍不转请检查继电器/接线/风机供电'
@@ -682,7 +684,7 @@ function createWindow() {
     if (win && !win.isDestroyed()) {
       fitZoomToWindow();
       broadcastLayoutMode();   // 初始化布局模式（加载完成后渲染层监听已就绪）
-      win.webContents.send('alarm-config', alarmConfig);
+      win.webContents.send(CH.ALARM_CONFIG, alarmConfig);
       broadcastFanThresholdConfig();
       broadcastConnConfig();   // 回显上次保存的连接参数
     }
@@ -795,7 +797,7 @@ function createFloatWin() {
   floatWin.webContents.on('did-finish-load', () => {
     if (floatWin && !floatWin.isDestroyed()) {
       floatWin.webContents.setZoomFactor(floatZoom);   // 防 loadFile 重置 zoom，再锁一次
-      floatWin.webContents.send('float-alarm-config', alarmConfig);
+      floatWin.webContents.send(CH.FLOAT_ALARM_CONFIG, alarmConfig);
     }
   });
   // 默认整窗鼠标穿透并转发 mousemove，由渲染进程按卡片区域动态切换
@@ -818,7 +820,7 @@ function toggleFloatWin() {
 
 // 向悬浮窗推送一帧数据（kV 原值，换算在渲染层做，与主界面一致）
 function sendToFloat(data) {
-  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float-data', data);
+  if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send(CH.FLOAT_DATA, data);
 }
 
 // ---------- 采集子进程管理 ----------
@@ -850,20 +852,20 @@ function startWorker(args) {
         msg.data.level = g.level;
         // 蜂鸣边沿：等级变化（升级或降级）都响，黄1声/橙2声/红3声随指令带上等级；持续同级、降到 0（正常）不响
         if (g.level !== lastAlarmLevel && g.level >= 1 && alarmConfig.beep) {
-          sendToRenderer('alarm-beep', { level: g.level, absVolt: g.absVolt });
+          sendToRenderer(CH.ALARM_BEEP, { level: g.level, absVolt: g.absVolt });
         }
         lastAlarmLevel = g.level;
         fanController.onFrame(msg.data, g.level, g.absVolt);
         appendCsv(msg.data);          // 主进程直接落盘，不依赖界面
         sendToFloat(msg.data);        // 推送到悬浮监测球（含 level，悬浮球据此配色）
       }
-      sendToRenderer('worker-message', msg);
+      sendToRenderer(CH.WORKER_MESSAGE, msg);
     },
     onParseError: line => {
-      sendToRenderer('worker-message', { type: 'error', msg: '消息解析失败：' + line });
+      sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '消息解析失败：' + line });
     },
     onStderr: text => {
-      sendToRenderer('worker-message', { type: 'error', msg: '[worker] ' + text.trim() });
+      sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '[worker] ' + text.trim() });
     },
     onExit: code => {
       // P1-6 worker 重启竞态：仅当退出的正是当前全局引用指向的进程时才处理。
@@ -872,7 +874,7 @@ function startWorker(args) {
       // P1-3：仅“意外退出”才当作数据源中断。主动停止时 stopFanSafely() 已置 expectedExit=true，
       // 此处跳过 onSourceStatus(false)，避免重启 5s 定时器 → 6 秒后误报 DATA_TIMEOUT/FAULT。
       if (!expectedExit) fanController.onSourceStatus(false);
-      sendToRenderer('worker-message', { type: 'status', connected: false, msg: '采集进程已退出（code ' + code + '）' });
+      sendToRenderer(CH.WORKER_MESSAGE, { type: 'status', connected: false, msg: '采集进程已退出（code ' + code + '）' });
       worker = null;
     }
   });
@@ -884,27 +886,27 @@ function startWorker(args) {
 // 方案 A 收敛保险：渲染层 resize 时通知主进程按「当前内容区绝对尺寸」重算 zoom。
 // 直接用 fitZoomToWindow()（幂等），不用「当前 zoom × 视口比值」增量式公式：
 // setZoomFactor 后渲染层视口更新有延迟，连续 resize 会被重复乘系数导致 zoom 发散。
-ipcMain.on('ui-fit-zoom', () => {
+ipcMain.on(CH.UI_FIT_ZOOM, () => {
   if(!win || win.isDestroyed()) return;
   fitZoomToWindow();
 });
 
-ipcMain.on('list-ports', () => {
+ipcMain.on(CH.LIST_PORTS, () => {
   // 列举串口用一个短命子进程，结果一次性回传。
   // 阶段 1：改用 core/worker-manager.js 的 spawnWorker（onLine 收集 ports，onClose 回传）。
   let ports = [];
   workerManager.spawnWorker(['--list'], {
     onLine: m => { if (m.type === 'ports') ports = m.ports; },
-    onClose: () => { if (win) win.webContents.send('ports-list', ports); }
+    onClose: () => { if (win) win.webContents.send(CH.PORTS_LIST, ports); }
   });
 });
 
 // ---------- 串口服务器 TCP「测试连接」 ----------
 // 探测逻辑抽在 src/sensor-tcp-probe.js：复用真实采集子进程（同一套采集帧/切帧/解析），
 // 短命跑一次，收到一帧合法传感器数据即成功；超时或连接失败给出可排查的诊断。
-ipcMain.handle('sensor-tcp-test', (e, cfg) => probeSensorTcp(cfg));
+ipcMain.handle(CH.SENSOR_TCP_TEST, (e, cfg) => probeSensorTcp(cfg));
 
-ipcMain.on('start采集', (e, cfg) => {
+function handleStartSession(e, cfg) {
   if (cfg.saveCsv) openCsv(); else closeCsv();
   // 连接参数随每次开始采集写盘，重启后界面自动回显（ESD-CONFIG/connection-config.json）。
   // 模拟模式（cfg.mock）不保存，避免把演示参数写进真实连接配置。
@@ -925,17 +927,21 @@ ipcMain.on('start采集', (e, cfg) => {
             '--interval', String(cfg.interval || 1000)];
   }
   startWorker(args);
-});
-
-ipcMain.on('stop采集', () => {
+}
+function handleStopSession() {
   stopWorker();
   stopFanSafely();   // 先写安全停机事件行，再关文件
   const done = closeCsv();   // P2-1：回传最终计数
-  if (done) sendToRenderer('worker-message', Object.assign({ type: 'csv-done' }, done));
-});
+  if (done) sendToRenderer(CH.WORKER_MESSAGE, Object.assign({ type: 'csv-done' }, done));
+}
+ipcMain.on(CH.START, handleStartSession);
+ipcMain.on(CH.STOP, handleStopSession);
+// 旧中文频道兼容注册（保留一个大版本周期，下个大版本删除）：旧版 preload 或外部脚本仍可用旧名。
+ipcMain.on(LEGACY['start采集'], handleStartSession);
+ipcMain.on(LEGACY['stop采集'], handleStopSession);
 
 // ---------- 风机联动 IPC ----------
-ipcMain.on('fan-set-mode', (e, mode) => {
+ipcMain.on(CH.FAN_SET_MODE, (e, mode) => {
   const hadJog = testHoldOn;   // 切模式前是否处于「点动试开」（硬件实际闭合）
   clearTestHold();   // 切模式后不再豁免点动，允许对账纠正遗留闭合
   const prev = fanController.getState();
@@ -953,7 +959,7 @@ ipcMain.on('fan-set-mode', (e, mode) => {
   refreshHwExpected();
   broadcastFanState(st);
 });
-ipcMain.on('fan-test', (e, action) => {
+ipcMain.on(CH.FAN_TEST, (e, action) => {
   const result = fanController.test(action);
   // 点动是瞬时动作、不改变状态机 state；用 testHoldOn 标记豁免，避免对账把点动开的风机立刻停掉。
   // 强关模式下也允许临时试开（现场试接线）：自动判级仍被强关闭锁，mode/state 不变，
@@ -961,28 +967,28 @@ ipcMain.on('fan-test', (e, action) => {
   if (result && result.ok !== false) testHoldOn = (action === 'on');
   refreshHwExpected();
   broadcastFanState(fanController.getState());
-  if (e && e.reply) e.reply('fan-command', result);
+  if (e && e.reply) e.reply(CH.FAN_COMMAND, result);
 });
-ipcMain.on('fan-get-state', e => {
-  if (e && e.reply) e.reply('fan-state', Object.assign({}, fanController.getState(), { jogHold: testHoldOn }));
+// 阶段 2：GET 类由 send+once 改为 invoke+handle，请求频道与广播频道分离，消除 once 监听泄漏。
+ipcMain.handle(CH.FAN_GET_STATE, () => {
+  return Object.assign({}, fanController.getState(), { jogHold: testHoldOn });
 });
-ipcMain.on('fan-get-hardware', e => {
-  const hw = lastHwSnapshot || { ok: false, simulated: !fanRelayConfig.enabled, error: '尚未读取到硬件状态' };
-  if (e && e.reply) e.reply('fan-hardware-status', hw);
+ipcMain.handle(CH.FAN_GET_HARDWARE, () => {
+  return lastHwSnapshot || { ok: false, simulated: !fanRelayConfig.enabled, error: '尚未读取到硬件状态' };
 });
-ipcMain.on('fan-config', e => {
-  if (e && e.reply) e.reply('fan-config', fanController.getConfig());
+ipcMain.handle(CH.FAN_GET_CONFIG, () => {
+  return fanController.getConfig();
 });
 
 // ---------- 风机阈值 IPC（启动线/停止线） ----------
-ipcMain.on('fan-threshold-get', e => {
-  if (e && e.reply) e.reply('fan-threshold-config', {
+ipcMain.handle(CH.FAN_THRESHOLD_GET, () => {
+  return {
     startV: fanController.config.startV,
     stopV: fanController.config.stopV,
     manualSet: fanThresholdConfig.manualSet,
     followStartV: alarmConfig.t3,
     followStopV: deriveFanStopV(alarmConfig.t3)
-  });
+  };
 });
 function saveFanThreshold(cfg) {
   fanThresholdConfig = normalizeFanThresholdConfig(cfg);
@@ -993,26 +999,26 @@ function saveFanThreshold(cfg) {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(fanThresholdConfig, null, 2), 'utf8');
   } catch (err) {
-    sendToRenderer('worker-message', { type: 'error', msg: '保存风机阈值失败：' + err.message });
+    sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '保存风机阈值失败：' + err.message });
   }
   broadcastFanThresholdConfig();
   broadcastFanState(fanController.getState());
 }
-ipcMain.on('fan-threshold-set', (e, cfg) => { saveFanThreshold(cfg); });
+ipcMain.on(CH.FAN_THRESHOLD_SET, (e, cfg) => { saveFanThreshold(cfg); });
 // 恢复跟随报警阈值：清掉手改标记并写盘。
-ipcMain.on('fan-threshold-reset', () => {
+ipcMain.on(CH.FAN_THRESHOLD_RESET, () => {
   saveFanThreshold({ startV: alarmConfig.t3, stopV: deriveFanStopV(alarmConfig.t3), manualSet: false });
 });
 
 // ---------- 风机继电器配置 IPC ----------
-ipcMain.on('fan-relay-get-config', e => {
-  if (e && e.reply) e.reply('fan-relay-config', fanRelayConfig);
+ipcMain.handle(CH.FAN_RELAY_GET_CONFIG, () => {
+  return fanRelayConfig;
 });
-ipcMain.on('fan-relay-set-config', (e, cfg) => {
+ipcMain.on(CH.FAN_RELAY_SET_CONFIG, (e, cfg) => {
   applyFanRelayConfig(cfg);
 });
 // 测试连接：临时连目标 IP:端口，只探测 TCP 能否建立，不发任何控制帧。
-ipcMain.handle('fan-relay-test', async (e, cfg) => {
+ipcMain.handle(CH.FAN_RELAY_TEST, async (e, cfg) => {
   const c = normalizeFanRelayConfig(Object.assign({}, fanRelayConfig, cfg || {}));
   return await new Promise(resolve => {
     let settled = false;
@@ -1043,12 +1049,12 @@ ipcMain.handle('fan-relay-test', async (e, cfg) => {
 });
 
 // ---------- 传感器连接配置 IPC ----------
-ipcMain.on('conn-get-config', e => { if (e && e.reply) e.reply('conn-config', connConfig); });
-ipcMain.on('conn-set-config', (e, cfg) => { saveConnConfig(cfg); });
+ipcMain.handle(CH.CONN_GET_CONFIG, () => { return connConfig; });
+ipcMain.on(CH.CONN_SET_CONFIG, (e, cfg) => { saveConnConfig(cfg); });
 
 // ---------- 报警配置 IPC ----------
-ipcMain.on('alarm-get-config', e => { if (e && e.reply) e.reply('alarm-config', alarmConfig); });
-ipcMain.on('alarm-set-config', (e, cfg) => {
+ipcMain.handle(CH.ALARM_GET_CONFIG, () => { return alarmConfig; });
+ipcMain.on(CH.ALARM_SET_CONFIG, (e, cfg) => {
   applyAlarmConfig(cfg, true);
   lastAlarmLevel = 0;   // 阈值变更可能改变等级，重置边沿避免误响/漏响
   try {
@@ -1056,13 +1062,13 @@ ipcMain.on('alarm-set-config', (e, cfg) => {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(alarmConfig, null, 2), 'utf8');
   } catch (err) {
-    sendToRenderer('worker-message', { type: 'error', msg: '保存报警配置失败：' + err.message });
+    sendToRenderer(CH.WORKER_MESSAGE, { type: 'error', msg: '保存报警配置失败：' + err.message });
   }
 });
 
 // ---------- 悬浮窗 IPC ----------
-ipcMain.on('toggle-float', toggleFloatWin);
-ipcMain.on('float-close', () => {
+ipcMain.on(CH.TOGGLE_FLOAT, toggleFloatWin);
+ipcMain.on(CH.FLOAT_CLOSE, () => {
   if (quitting) return;
   // 主窗口已点 × 隐藏（或已销毁）时，关掉悬浮球就再无可见界面，直接退出程序；
   // 主窗口仍可见时只收起悬浮球，不打断监测。
@@ -1070,13 +1076,13 @@ ipcMain.on('float-close', () => {
   if (floatWin && !floatWin.isDestroyed()) floatWin.hide();
 });
 // 透明区穿透：ignore=true 并 forward，渲染进程仍能收到 mousemove 以判断何时恢复交互
-ipcMain.on('float-ignore', (e, ignore) => {
+ipcMain.on(CH.FLOAT_IGNORE, (e, ignore) => {
   if (floatWin && !floatWin.isDestroyed()) floatWin.setIgnoreMouseEvents(!!ignore, { forward: true });
 });
 // 拖拽：按渲染进程报告的增量移动窗口。
 // 必须用 setBounds 每次显式写死宽高：setPosition 在 DPI 缩放（如 125%）下
 // 逐帧移动会让窗口尺寸累积放大，导致悬浮球越拖越大并露出主界面。
-ipcMain.on('float-drag-by', (e, d) => {
+ipcMain.on(CH.FLOAT_DRAG_BY, (e, d) => {
   if (!floatWin || floatWin.isDestroyed() || !d) return;
   // P1-5：渲染层上报 CSS px 增量，只在主进程乘一次 floatZoom 转 DIP；渲染层不得自行换算。
   const [x, y] = floatWin.getPosition();
@@ -1113,25 +1119,25 @@ function applyFloatUserScale(scale, anchor){
     floatWin.setBounds(clampFloatBounds(anchor.x, anchor.y, floatDipW, floatDipH));
   }
 }
-ipcMain.on('float-resize-begin', () => {
+ipcMain.on(CH.FLOAT_RESIZE_BEGIN, () => {
   if (!floatWin || floatWin.isDestroyed()) return;
   const [x, y] = floatWin.getPosition();
   floatResizeStart = { x, y, dipW: floatDipW, zoom: floatZoom, base: floatBaseW };
 });
-ipcMain.on('float-resize-by', (e, d) => {
+ipcMain.on(CH.FLOAT_RESIZE_BY, (e, d) => {
   if (!floatResizeStart || !floatWin || floatWin.isDestroyed() || !d) return;
   // 累计 CSS px 水平增量 × 起点 zoom = DIP 增量；目标宽 clamp 到 [基准, 基准×4/3]。
   const targetW = floatResizeStart.dipW + (Number(d.dx) || 0) * floatResizeStart.zoom;
   applyFloatUserScale(targetW / floatResizeStart.base, floatResizeStart);
 });
-ipcMain.on('float-resize-end', () => {
+ipcMain.on(CH.FLOAT_RESIZE_END, () => {
   floatResizeStart = null;
   saveFloatUserScale(floatUserScale);
 });
 // 单击悬浮球卡片：唤出主界面（透明区穿透，只有卡片区能收到点击）
-ipcMain.on('float-open-main', showMainWindow);
+ipcMain.on(CH.FLOAT_OPEN_MAIN, showMainWindow);
 // 右键悬浮球卡片：弹出原生菜单
-ipcMain.on('float-context-menu', () => {
+ipcMain.on(CH.FLOAT_CONTEXT_MENU, () => {
   if (!floatWin || floatWin.isDestroyed()) return;
   const menu = Menu.buildFromTemplate([
     { label: '显示主界面', click: showMainWindow },
@@ -1173,8 +1179,8 @@ function onDisplayMetricsChanged(){
       y: Math.round(Math.max(area.y, Math.min(b.y, area.y + area.height - floatDipH - margin))),
       width: floatDipW, height: floatDipH
     });
-    floatWin.webContents.send('float-alarm-config', alarmConfig);
-    floatWin.webContents.send('float-fan-state', fanController.getState());   // 仅 2.0
+    floatWin.webContents.send(CH.FLOAT_ALARM_CONFIG, alarmConfig);
+    floatWin.webContents.send(CH.FLOAT_FAN_STATE, fanController.getState());   // 仅 2.0
   }
 }
 
