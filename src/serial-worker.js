@@ -35,16 +35,8 @@ try {
 }
 
 // ---------- Modbus-RTU 帧处理（与 esd-demo/server.js 完全一致） ----------
-function modbusCrc16(buf) {
-  let crc = 0xFFFF;
-  for (let i = 0; i < buf.length; i++) {
-    crc ^= buf[i];
-    for (let j = 0; j < 8; j++) {
-      crc = (crc & 1) ? ((crc >> 1) ^ 0xA001) : (crc >> 1);
-    }
-  }
-  return crc;
-}
+// 阶段 1：CRC16 复用 core/modbus.js 唯一真源（抽取#5）。
+const { modbusCrc16 } = require('../core/modbus.js');
 
 // 读输入寄存器 0x1000 起 9 个寄存器：温度1000 湿度1002 静电压1004 传感器值1006 报警1008
 function buildReadFrame(slaveId = 1) {

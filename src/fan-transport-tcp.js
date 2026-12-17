@@ -25,18 +25,8 @@ const net = require('net');
 const path = require('path');
 // 阶段 1：日志落盘复用 core/command-log.js（纯搬移，日志格式与回调语义不变）。
 const { appendFanLogLine } = require('../core/command-log.js');
-
-/** Modbus CRC16（低字节在前），与 serial-worker.js 中算法一致。 */
-function modbusCrc16(buf) {
-  let crc = 0xFFFF;
-  for (let i = 0; i < buf.length; i++) {
-    crc ^= buf[i];
-    for (let j = 0; j < 8; j++) {
-      crc = (crc & 1) ? ((crc >> 1) ^ 0xA001) : (crc >> 1);
-    }
-  }
-  return crc;
-}
+// 阶段 1：CRC16 复用 core/modbus.js 唯一真源（抽取#5）。
+const { modbusCrc16 } = require('../core/modbus.js');
 
 /**
  * 生成"写单个 DO"的 Modbus RTU 帧（功能码 05）。
