@@ -31,6 +31,8 @@ const workerManager = createWorkerManager({
   workerPath: path.join(__dirname, 'src', 'serial-worker.js')
 });
 // 阶段 1：CSV 落盘集中到 core/csv-store.js（纯搬移，保持同步写）。
+// 阶段 1：硬件对账判定逻辑抽到 core/fan-reconcile.js（纯函数，main.js 保留副作用）。
+const fanReconcile = require('./core/fan-reconcile.js');
 const { createCsvStore } = require('./core/csv-store.js');
 const csvStore = createCsvStore({
   csvDir: () => appPaths.csvDir(),
@@ -470,10 +472,7 @@ function broadcastFanRelayConfig() {
 // 而软件状态机 state 只是"意图"。每秒读一次 DO 真实状态，让界面显示真实值，
 // 并在"软件期望停机但硬件仍闭合"时自动补发停机帧（强电安全优先）。
 const HW_POLL_MS = 1000;
-const ON_STATES = ['ON', 'MANUAL_ON', 'START_PENDING', 'STOP_PENDING'];
-const RECONCILE_GRACE_MS = 2500;   // 发闭合帧后宽限：等确认帧走完，避免误判刚启动为脱节
-const RECONCILE_COOLDOWN_MS = 5000; // 补停/补开后冷却：连接问题时避免刷屏发帧
-const RECONCILE_START_MISS = 2;     // 期望开机但 DO 断开需连续 N 拍才补开，防单拍读失败误判
+// 阶段 1：ON_STATES 与宽限/冷却/连续拍数常量已迁至 core/fan-reconcile.js（唯一真源）。
 // testHoldOn 已在 broadcastFanState 之前声明（见文件上方），此处不再重复声明。
 let lastReconcileStopAt = 0;
 let lastReconcileStartAt = 0;      // 最近一次补发开机帧时刻（补开冷却基准）
@@ -481,11 +480,9 @@ let expectOnMissStreak = 0;        // 「期望开机但 DO 断开」连续拍�
 let hwPollTimer = null;
 let lastHwSnapshot = null;
 
-/** 软件当前是否"期望风机在转"（含点动保持）。 */
+/** 软件当前是否"期望风机在转"（含点动保持）。判定委托 core/fan-reconcile.js。 */
 function fanExpectedOn() {
-  if (testHoldOn) return true;
-  const s = fanController.getState();
-  return ON_STATES.indexOf(s.state) >= 0;
+  return fanReconcile.isExpectedOn(fanController.getState(), testHoldOn);
 }
 
 /**
@@ -495,8 +492,7 @@ function fanExpectedOn() {
  * 这里标记豁免，改由界面显示「指令重发中」，待 1Hz 轮询补发成功后自动消除。
  */
 function manualPending() {
-  const s = fanController.getState();
-  return !!(s && s.pendingManual);
+  return fanReconcile.isManualPending(fanController.getState());
 }
 
 /** 广播硬件状态给主界面和悬浮球。 */
@@ -512,25 +508,24 @@ function refreshHwExpected() {
   if (!lastHwSnapshot) return;
   const pending = manualPending();
   const hw = Object.assign({}, lastHwSnapshot, { expectedOn: fanExpectedOn(), pendingManual: pending });
-  // 待重发期间豁免 mismatch（指令在途，非真正脱节），避免出现误导性的红色状态不一致告警。
-  hw.mismatch = !pending && hw.ok && !hw.stale && (!!hw.do1 !== !!hw.expectedOn);
+  // 待重发期间豁免 mismatch（指令在途，非真正脱节），判定委托 core/fan-reconcile.js。
+  hw.mismatch = fanReconcile.computeMismatch(hw, hw.expectedOn);
   broadcastFanHardware(hw);
 }
 
 /** 对账：期望停机但硬件 DO1 闭合 → 宽限/冷却过后补发停机帧。 */
 function reconcileHardware(hw) {
-  if (!hw || !hw.ok || !hw.do1) return;          // 读失败或硬件本就断开，不干预
-  if (fanExpectedOn()) return;                    // 期望开机（含点动），不干预
+  // 判定委托 core/fan-reconcile.js（含读失败/DO状态/期望态/冷却/宽限窗口）。
+  // 宽限语义：只覆盖"刚发过停机帧、尚未读回该帧之后新状态"的小窗口；
+  // 读回停机帧之后的状态即解除宽限，据实补停（最多滞后 1 个轮询拍）。
   const now = Date.now();
-  if (now - lastReconcileStopAt < RECONCILE_COOLDOWN_MS) return;
   const st = fanTransport && typeof fanTransport.status === 'function' ? fanTransport.status() : null;
-  const lastOff = st && st.lastOffAt ? st.lastOffAt : 0;
-  const hwTs = st && st.lastDoStatus ? (st.lastDoStatus.ts || 0) : 0;
-  // 宽限只覆盖"刚发过停机帧、尚未读回该帧之后新状态"这一小段窗口。
-  // 旧实现用 lastOnAt（逻辑开机时刻）做基准：常闭接法下强开→强关→自动
-  // 会让宽限从强开算起，把自动后的补停整整拖过 2.5s，看起来像切换没生效。
-  // 一旦读回停机帧之后的状态即解除宽限，据实补停（最多滞后 1 个轮询拍）。
-  if (lastOff && hwTs < lastOff && now - lastOff < RECONCILE_GRACE_MS) return;
+  if (!fanReconcile.shouldReconcileStop(hw, {
+    expectedOn: fanExpectedOn(),
+    now,
+    lastReconcileStopAt,
+    transportStatus: st
+  })) return;
   // 到这一步：软件明确期望停机，硬件却闭合，且不在宽限/冷却期 —— 强制补停。
   lastReconcileStopAt = now;
   testHoldOn = false;
@@ -550,20 +545,20 @@ function reconcileHardware(hw) {
  * 对账（反方向·补开）：期望开机但硬件 DO1 断开 → 连续多拍确认后自动补发开机帧。
  * 治偶发「强开/联动后界面在转、风机实际没启动」：写帧提交成功≠继电器真闭合，
  * 设备 IO 忙/丢帧/链路半死时 DO1 仍断开，旧逻辑只报"状态不一致"不自愈，只能靠
- * 用户再点一次。这里连续 RECONCILE_START_MISS 拍确认后补发 ON 帧并带冷却，
+ * 用户再点一次。这里连续若干拍（见 core/fan-reconcile.js 的 RECONCILE_START_MISS）确认后补发 ON 帧并带冷却，
  * 偶发丢帧基本被下一拍自愈；补发后仍断开则保留红色告警提示用户现场检查。
  */
 function reconcileStartHardware(hw) {
-  if (!hw || !hw.ok || hw.stale) return;
-  if (!fanExpectedOn()) { expectOnMissStreak = 0; return; }   // 不期望开机，清计数
-  if (hw.do1) { expectOnMissStreak = 0; return; }             // 硬件已闭合，一致，清计数
-  if (hw.pendingManual) return;                               // 指令在途暂态，不计数不补发
-  expectOnMissStreak++;
-  if (expectOnMissStreak < RECONCILE_START_MISS) return;      // 需连续确认，防单拍读失败误判
-  const now = Date.now();
-  if (now - lastReconcileStartAt < RECONCILE_COOLDOWN_MS) return; // 冷却内不重发不刷屏
-  lastReconcileStartAt = now;
-  expectOnMissStreak = 0;
+  // 判定与连续计数委托 core/fan-reconcile.js（连续 N 拍 + 冷却，防单拍误判/刷屏）。
+  const verdict = fanReconcile.evaluateReconcileStart(hw, {
+    expectedOn: fanExpectedOn(),
+    now: Date.now(),
+    lastAt: lastReconcileStartAt,
+    streak: expectOnMissStreak
+  });
+  expectOnMissStreak = verdict.streak;
+  if (!verdict.shouldStart) return;
+  lastReconcileStartAt = verdict.lastAt;
   let r = null;
   try { r = fanTransport.turnOn('硬件对账：软件期望开机但风机实际断开，自动补发开机'); } catch (e) {}
   const ok = !!(r && r.ok);
@@ -582,7 +577,7 @@ function reconcileStartHardware(hw) {
  * S508R 3022 口实测偶发返回 Modbus 异常 0x81/0x04，单次失败沿用上次读数并标 stale，
  * 连续 3 次才升级为"硬件：读取失败"，避免界面无意义地频繁闪黄。
  */
-const HW_FAIL_ALERT_STREAK = 3;
+// HW_FAIL_ALERT_STREAK 已迁至 core/fan-reconcile.js（唯一真源）。
 let hwFailStreak = 0;
 let hwPollGen = 0;
 function startHardwarePolling() {
@@ -601,29 +596,18 @@ function startHardwarePolling() {
     fanTransport.readDoStatus(function (r) {
       if (gen !== hwPollGen) return;
       if (r.ok) hwFailStreak = 0; else hwFailStreak++;
-      const stale = !r.ok && !!r.cached && hwFailStreak < HW_FAIL_ALERT_STREAK;
-      const hw = {
-        ok: stale || !!r.ok,
-        stale: stale,
-        simulated: false,
-        mask: r.ok ? r.mask : (r.cached ? r.cached.mask : null),
-        do1: r.ok ? r.do1 : !!(r.cached && r.cached.do1),
-        do2: r.ok ? r.do2 : !!(r.cached && r.cached.do2),
-        do3: r.ok ? r.do3 : !!(r.cached && r.cached.do3),
-        do4: r.ok ? r.do4 : !!(r.cached && r.cached.do4),
-        at: r.ok ? r.at : (r.cached ? r.cached.at : null),
-        error: r.error || '',
+      // 快照构造与 mismatch 判定委托 core/fan-reconcile.js（含 stale 沿用缓存）。
+      // 最近一次自动补发时刻随快照下发，供界面 tooltip 自包含展示"已补发（时间）"。
+      const hw = fanReconcile.buildHardwareSnapshot(r, {
         expectedOn: fanExpectedOn(),
         pendingManual: manualPending(),
-        // 最近一次自动补发时刻随快照下发，供界面 tooltip 自包含展示"已补发（时间）"
-        lastStartReconcileAt: lastReconcileStartAt || null,
-        lastStopReconcileAt: lastReconcileStopAt || null
-      };
-      // 状态存疑时不做"不一致"判定，也不补发停机帧，避免用过期读数误动作。
-      // 手动指令待重发期间同样豁免：指令在途，DO1 尚未反映新意图属预期暂态。
-      hw.mismatch = !hw.pendingManual && hw.ok && !stale && (!!hw.do1 !== !!hw.expectedOn);
+        hwFailStreak,
+        lastStartReconcileAt: lastReconcileStartAt,
+        lastStopReconcileAt: lastReconcileStopAt
+      });
       broadcastFanHardware(hw);
-      if (!stale) { reconcileHardware(hw); reconcileStartHardware(hw); }
+      // 状态存疑(stale)时不做补发，避免用过期读数误动作。
+      if (!hw.stale) { reconcileHardware(hw); reconcileStartHardware(hw); }
       // 手动指令待重发：强开/强关/点动时若继电器 TCP 恰好在重连，指令被软失败暂存，
       // 这里借 1Hz 轮询在链路恢复后补发，避免「界面强开但风机没启动」的矛盾状态。
       // 补发成功会广播新状态；不阻塞轮询节奏。
@@ -956,7 +940,7 @@ ipcMain.on('fan-set-mode', (e, mode) => {
   // 退出点动试开时同样要当场对齐：期间硬件真闭合、setMode 却认为已停而不发帧，
   // 只靠 1Hz 对账补停会拖过宽限/冷却，界面已显示新模式而风机还在转。
   const fromJog = hadJog && mode !== 'manual-on';   // 切强开本就要开机，无需对齐
-  const toAutoIdle = mode === 'auto' && st.state === 'OFF' && ON_STATES.indexOf(prev.state) < 0;
+  const toAutoIdle = mode === 'auto' && st.state === 'OFF' && fanReconcile.ON_STATES.indexOf(prev.state) < 0;
   if (fromJog || toAutoIdle) {
     alignFanHardwareSafe(fromJog ? '退出点动试开，硬件安全对齐' : '切回自动模式，硬件安全对齐');
   }
