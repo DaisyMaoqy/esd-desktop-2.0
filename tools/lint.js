@@ -18,11 +18,15 @@ const ROOT = path.join(__dirname, '..');
 
 // 显式列出纳入检查的目录/文件：业务源码 + 测试 + 工具自身。
 // 刻意排除：node_modules/、dist/（含 win-unpacked）、lib/echarts.min.js（第三方压缩产物）。
+// 阶段 3 补齐：core/ 与 windows/ 是阶段 1 抽出的模块，此前漏在扫描范围外，
+// 等于阶段 1 之后新增的 8 个 core 模块 + broadcast.js 一直没有语法检查守护。
 const targets = [
   { dir: ROOT, pattern: /^(main|preload)\.js$/ },
   { dir: path.join(ROOT, 'src'), pattern: /\.js$/ },
   { dir: path.join(ROOT, 'src', 'ui'), pattern: /\.js$/ },   // 阶段 2：前端抽离出的 UI 模块
   { dir: path.join(ROOT, 'shared'), pattern: /\.js$/ },      // 阶段 2：IPC 频道唯一真源
+  { dir: path.join(ROOT, 'core'), pattern: /\.js$/ },        // 阶段 3 补齐：阶段 1 抽出的核心模块
+  { dir: path.join(ROOT, 'windows'), pattern: /\.js$/ },     // 阶段 3 补齐：双窗口广播
   { dir: path.join(ROOT, 'test'), pattern: /\.test\.js$/ },
   { dir: path.join(ROOT, 'tools'), pattern: /\.js$/ }
 ];
