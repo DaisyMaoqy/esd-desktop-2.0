@@ -6,7 +6,6 @@
 'use strict';
 
 const { app, BrowserWindow, ipcMain, screen, Menu, Tray } = require('electron');
-const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const esdRules = require('./src/esd-rules.js');           // 判级唯一真源
@@ -25,6 +24,12 @@ const {
   normalizeConnConfig, normalizeAlarmConfig, normalizeFanThresholdConfig,
   normalizeFanRelayConfig, normalizeFloatView, readJsonConfig
 } = require('./core/config-store.js');
+// 阶段 1：worker 子进程启动与 stdout 行解析集中到 core/worker-manager.js（纯搬移）。
+const { createWorkerManager } = require('./core/worker-manager.js');
+const workerManager = createWorkerManager({
+  execPath: process.execPath,
+  workerPath: path.join(__dirname, 'src', 'serial-worker.js')
+});
 
 let win = null;
 let worker = null;
@@ -705,9 +710,7 @@ function alignFanHardwareSafe(reason) {
 // 启动硬件状态轮询（1Hz）——放在变量/函数定义之后，避免暂时性死区。
 startHardwarePolling();
 
-// 关键：打包后 process.execPath 指向应用 exe 本身，必须让它以纯 Node 模式运行子进程，
-// 否则 worker.js 会被当成 Electron 界面程序启动而失败。开发/打包两种模式都适用。
-const WORKER_ENV = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+// 关键：以纯 Node 模式运行子进程的 WORKER_ENV 已随 worker-manager 迁至 core/（阶段 1）。
 
 function createWindow() {
   // 双目标固定：物理内容区 1358x835（与现场截图一致）+ CSS 视口 1087x668。
@@ -900,56 +903,47 @@ function startWorker(args) {
   expectedExit = false;   // P1-3：新一轮采集开始，之后的 worker 退出不再是“预期内”
   lastAlarmLevel = 0;     // 每次启动采集重置蜂鸣边沿：停止瞬间若正处红色，重启后仍能重新响
   stopWorker();
-  const workerPath = path.join(__dirname, 'src', 'serial-worker.js');
-  worker = spawn(process.execPath, [workerPath, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: WORKER_ENV });
-  // P1-6：捕获本次子进程身份。exit 事件异步到达，快速重启时旧进程的 exit
-  // 会晚于新进程 spawn，若无条件清空 worker / 触发风机中断会误伤新会话。
-  const exitedPid = worker.pid;
-
-  let buf = '';
-  worker.stdout.on('data', chunk => {
-    buf += chunk.toString();
-    const lines = buf.split('\n');
-    buf = lines.pop();
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const msg = JSON.parse(line);
-        if (msg.type === 'status') {
-          fanController.onSourceStatus(!!msg.connected);  // 数据源在线/离线通知
-          if (!msg.connected) lastAlarmLevel = 0;          // 断开后重置蜂鸣边沿
-        }
-        if (msg.type === 'data' && msg.data) {
-          // 判级唯一真源：按用户配置的阈值判级，覆盖设备上报 level
-          const g = gradeByVoltage(msg.data.value, alarmLevels(alarmConfig));
-          msg.data.level = g.level;
-          // 蜂鸣边沿：等级变化（升级或降级）都响，黄1声/橙2声/红3声随指令带上等级；持续同级、降到 0（正常）不响
-          if (g.level !== lastAlarmLevel && g.level >= 1 && alarmConfig.beep) {
-            sendToRenderer('alarm-beep', { level: g.level, absVolt: g.absVolt });
-          }
-          lastAlarmLevel = g.level;
-          fanController.onFrame(msg.data, g.level, g.absVolt);
-          appendCsv(msg.data);          // 主进程直接落盘，不依赖界面
-          sendToFloat(msg.data);        // 推送到悬浮监测球（含 level，悬浮球据此配色）
-        }
-        sendToRenderer('worker-message', msg);
+  // 阶段 1：spawn + stdout 行解析交给 core/worker-manager.js；业务分发原样保留在回调中。
+  worker = workerManager.spawnWorker(args, {
+    onLine: msg => {
+      if (msg.type === 'status') {
+        fanController.onSourceStatus(!!msg.connected);  // 数据源在线/离线通知
+        if (!msg.connected) lastAlarmLevel = 0;          // 断开后重置蜂鸣边沿
       }
-      catch (e) { sendToRenderer('worker-message', { type: 'error', msg: '消息解析失败：' + line }); }
+      if (msg.type === 'data' && msg.data) {
+        // 判级唯一真源：按用户配置的阈值判级，覆盖设备上报 level
+        const g = gradeByVoltage(msg.data.value, alarmLevels(alarmConfig));
+        msg.data.level = g.level;
+        // 蜂鸣边沿：等级变化（升级或降级）都响，黄1声/橙2声/红3声随指令带上等级；持续同级、降到 0（正常）不响
+        if (g.level !== lastAlarmLevel && g.level >= 1 && alarmConfig.beep) {
+          sendToRenderer('alarm-beep', { level: g.level, absVolt: g.absVolt });
+        }
+        lastAlarmLevel = g.level;
+        fanController.onFrame(msg.data, g.level, g.absVolt);
+        appendCsv(msg.data);          // 主进程直接落盘，不依赖界面
+        sendToFloat(msg.data);        // 推送到悬浮监测球（含 level，悬浮球据此配色）
+      }
+      sendToRenderer('worker-message', msg);
+    },
+    onParseError: line => {
+      sendToRenderer('worker-message', { type: 'error', msg: '消息解析失败：' + line });
+    },
+    onStderr: text => {
+      sendToRenderer('worker-message', { type: 'error', msg: '[worker] ' + text.trim() });
+    },
+    onExit: code => {
+      // P1-6 worker 重启竞态：仅当退出的正是当前全局引用指向的进程时才处理。
+      // 旧进程 exit 不得清空已被新进程替换的 worker 引用，也不得误触发风机数据源中断。
+      if (!worker || worker.pid !== exitedPid) return;
+      // P1-3：仅“意外退出”才当作数据源中断。主动停止时 stopFanSafely() 已置 expectedExit=true，
+      // 此处跳过 onSourceStatus(false)，避免重启 5s 定时器 → 6 秒后误报 DATA_TIMEOUT/FAULT。
+      if (!expectedExit) fanController.onSourceStatus(false);
+      sendToRenderer('worker-message', { type: 'status', connected: false, msg: '采集进程已退出（code ' + code + '）' });
+      worker = null;
     }
   });
-  worker.stderr.on('data', chunk => {
-    sendToRenderer('worker-message', { type: 'error', msg: '[worker] ' + chunk.toString().trim() });
-  });
-  worker.on('exit', code => {
-    // P1-6 worker 重启竞态：仅当退出的正是当前全局引用指向的进程时才处理。
-    // 旧进程 exit 不得清空已被新进程替换的 worker 引用，也不得误触发风机数据源中断。
-    if (!worker || worker.pid !== exitedPid) return;
-    // P1-3：仅“意外退出”才当作数据源中断。主动停止时 stopFanSafely() 已置 expectedExit=true，
-    // 此处跳过 onSourceStatus(false)，避免重启 5s 定时器 → 6 秒后误报 DATA_TIMEOUT/FAULT。
-    if (!expectedExit) fanController.onSourceStatus(false);
-    sendToRenderer('worker-message', { type: 'status', connected: false, msg: '采集进程已退出（code ' + code + '）' });
-    worker = null;
-  });
+  // P1-6：捕获本次子进程身份，供 onExit 回调做竞态判定（闭包引用 exitedPid）。
+  const exitedPid = worker.pid;
 }
 
 // ---------- IPC ----------
@@ -962,16 +956,12 @@ ipcMain.on('ui-fit-zoom', () => {
 });
 
 ipcMain.on('list-ports', () => {
-  // 列举串口用一个短命子进程，结果一次性回传
-  const workerPath = path.join(__dirname, 'src', 'serial-worker.js');
-  const p = spawn(process.execPath, [workerPath, '--list'], { stdio: ['ignore', 'pipe', 'pipe'], env: WORKER_ENV });
-  let out = '';
-  p.stdout.on('data', c => { out += c.toString(); });
-  p.on('close', () => {
-    const lines = out.split('\n').filter(Boolean);
-    let ports = [];
-    for (const l of lines) { try { const m = JSON.parse(l); if (m.type === 'ports') ports = m.ports; } catch (e) {} }
-    if (win) win.webContents.send('ports-list', ports);
+  // 列举串口用一个短命子进程，结果一次性回传。
+  // 阶段 1：改用 core/worker-manager.js 的 spawnWorker（onLine 收集 ports，onClose 回传）。
+  let ports = [];
+  workerManager.spawnWorker(['--list'], {
+    onLine: m => { if (m.type === 'ports') ports = m.ports; },
+    onClose: () => { if (win) win.webContents.send('ports-list', ports); }
   });
 });
 

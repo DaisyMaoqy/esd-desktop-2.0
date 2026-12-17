@@ -13,13 +13,13 @@
  */
 'use strict';
 
-const { spawn } = require('child_process');
 const path = require('path');
+// 阶段 1：复用 core/worker-manager.js 的 spawnWorker（WORKER_ENV 唯一真源，三处共用）。
+const { createWorkerManager } = require('../core/worker-manager.js');
 
-const WORKER_ENV = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
-
-function probeSensorTcp(cfg) {
+function probeSensorTcp(cfg, deps) {
   const c = cfg || {};
+  const injectedManager = deps && deps.workerManager;
   const host = String(c.tcpHost || '').trim();
   const port = Number(c.tcpPort) || 4001;
   const slave = Number(c.slave) || 1;
@@ -28,13 +28,13 @@ function probeSensorTcp(cfg) {
   if (!(port > 0 && port <= 65535)) return Promise.resolve({ ok: false, msg: '端口需在 1~65535 之间', data: null });
 
   const workerPath = path.join(__dirname, 'serial-worker.js');
-  const probe = spawn(process.execPath,
-    [workerPath, '--tcp-host', host, '--tcp-port', String(port),
-     '--slave', String(slave), '--interval', '300'],
-    { stdio: ['ignore', 'pipe', 'pipe'], env: WORKER_ENV });
+  const workerManager = injectedManager || createWorkerManager({
+    execPath: process.execPath,
+    workerPath: workerPath
+  });
 
   return new Promise(resolve => {
-    let settled = false, out = '', connected = false, errMsg = '', timer = null;
+    let settled = false, connected = false, errMsg = '', timer = null, probe = null;
 
     const diagnose = () => {
       const prefix = connected
@@ -49,13 +49,11 @@ function probeSensorTcp(cfg) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      try { probe.kill(); } catch (err) {}
+      try { if (probe) probe.kill(); } catch (err) {}
       resolve({ ok: !!ok, msg: msg, data: data || null });
     };
-    const onLine = line => {
-      if (!line.trim()) return;
-      let m;
-      try { m = JSON.parse(line); } catch (err) { return; }
+    // 阶段 1：manager 已完成行缓冲 + JSON.parse，onLine 直接收 msg（原 onLine 自行 parse 的部分上移）。
+    const onLine = m => {
       if (m.type === 'status' && m.connected) connected = true;
       else if (m.type === 'error') errMsg = m.msg || errMsg;
       else if (m.type === 'data' && m.data) {
@@ -65,15 +63,16 @@ function probeSensorTcp(cfg) {
       }
     };
 
-    probe.stdout.on('data', chunk => {
-      out += chunk.toString();
-      const lines = out.split('\n');
-      out = lines.pop();
-      lines.forEach(onLine);
-    });
-    probe.stderr.on('data', chunk => { errMsg += chunk.toString(); });
-    probe.on('error', err => finish(false, '启动采集测试进程失败：' + err.message));
-    probe.on('close', () => { if (!settled) finish(false, diagnose()); });
+    probe = workerManager.spawnWorker(
+      ['--tcp-host', host, '--tcp-port', String(port), '--slave', String(slave), '--interval', '300'],
+      {
+        onLine,
+        onParseError: () => {},   // 探测忽略无法解析的行（原实现 catch 后 return）
+        onStderr: text => { errMsg += text; },
+        onError: err => finish(false, '启动采集测试进程失败：' + err.message),
+        onClose: () => { if (!settled) finish(false, diagnose()); }
+      }
+    );
     timer = setTimeout(() => finish(false, diagnose()), TEST_TIMEOUT_MS);
   });
 }
