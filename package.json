@@ -5,8 +5,12 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
+    "test": "node --test test/esd-rules.test.js test/fan-controller.test.js test/fan-transport-tcp.test.js",
+    "lint": "node tools/lint.js",
     "worker:test": "node src/serial-worker.js --mock",
-    "dist": "electron-builder --win"
+    "check": "npm run lint && npm run test",
+    "dist": "electron-builder --win",
+    "dist:release": "npm run check && electron-builder --win"
   },
   "author": "中科飞龙",
   "license": "UNLICENSED",
