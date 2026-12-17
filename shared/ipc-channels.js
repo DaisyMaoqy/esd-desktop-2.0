@@ -80,10 +80,18 @@ const CH = Object.freeze({
   FLOAT_ALARM_CONFIG: 'float-alarm-config'
 });
 
-// 旧频道名 → 新频道名；main 侧据此保留旧名兼容注册，保留一个大版本周期后删除。
+// 旧频道名本身（main 侧兼容注册时监听的就是这些字符串）。
+// 注意：main.js 必须用本表注册，**不能**用 LEGACY[...]——那是映射后的新名，
+// 会与 CH.START / CH.STOP 在同一频道上重复注册，导致一次点击触发两次 handler。
+const LEGACY_NAMES = Object.freeze({
+  START: 'start采集',
+  STOP: 'stop采集'
+});
+
+// 旧名 → 新名映射（仅供 resolveChannel 把历史频道名解析为当前频道名）。
 const LEGACY = Object.freeze({
-  'start采集': CH.START,
-  'stop采集': CH.STOP
+  [LEGACY_NAMES.START]: CH.START,
+  [LEGACY_NAMES.STOP]: CH.STOP
 });
 
 /** 把可能的历史频道名解析为当前频道名；未知名原样返回。 */
@@ -91,4 +99,4 @@ function resolveChannel(name) {
   return Object.prototype.hasOwnProperty.call(LEGACY, name) ? LEGACY[name] : name;
 }
 
-module.exports = { CH, LEGACY, resolveChannel };
+module.exports = { CH, LEGACY, LEGACY_NAMES, resolveChannel };

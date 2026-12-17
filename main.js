@@ -9,7 +9,7 @@ const { app, BrowserWindow, ipcMain, screen, Menu, Tray } = require('electron');
 const path = require('path');
 const fs = require('fs');
 // 阶段 2：IPC 频道唯一真源，main / preload / float-preload 三处共用，禁止再写频道字符串字面量。
-const { CH, LEGACY } = require('./shared/ipc-channels.js');
+const { CH, LEGACY_NAMES } = require('./shared/ipc-channels.js');
 const esdRules = require('./src/esd-rules.js');           // 判级唯一真源
 const { gradeByVoltage, deriveFanStopV } = esdRules;
 const { FanController } = require('./src/fan-controller.js');
@@ -1061,8 +1061,10 @@ function handleStopSession() {
 ipcMain.on(CH.START, handleStartSession);
 ipcMain.on(CH.STOP, handleStopSession);
 // 旧中文频道兼容注册（保留一个大版本周期，下个大版本删除）：旧版 preload 或外部脚本仍可用旧名。
-ipcMain.on(LEGACY['start采集'], handleStartSession);
-ipcMain.on(LEGACY['stop采集'], handleStopSession);
+// 必须监听「旧名本身」而非 LEGACY[...]（映射后的新名），否则会与上面两行在同一频道重复注册，
+// 导致点一次「开始采集」执行两次（建两个 CSV、worker 启停两次）。
+ipcMain.on(LEGACY_NAMES.START, handleStartSession);
+ipcMain.on(LEGACY_NAMES.STOP, handleStopSession);
 
 // ---------- 风机联动 IPC ----------
 /**
