@@ -8,7 +8,8 @@
 'use strict';
 
 const path = require('path');
-const fs = require('fs');
+// 阶段 1：日志落盘复用 core/command-log.js（纯搬移，日志格式与回调语义不变）。
+const { appendFanLogLine } = require('../core/command-log.js');
 
 class MockFanTransport {
   /**
@@ -41,13 +42,8 @@ class MockFanTransport {
                  ' | 原因：' + text + ' | 模拟执行\n';
 
     // 路径一：本地日志（始终写，保证无界面时也能核对动作）。
-    let logError = null;
-    try {
-      fs.mkdirSync(this.logDir, { recursive: true });
-      fs.appendFileSync(this.logPath, line, 'utf8');
-    } catch (e) {
-      logError = e.message;
-    }
+    // 阶段 1：落盘样板抽到 core/command-log.js，行为与格式不变。
+    const logError = appendFanLogLine(this.logDir, line, this.logPath);
 
     // 路径二：回调通知界面 / CSV；回调异常不应影响联动逻辑。
     if (this.onCommandLog) {

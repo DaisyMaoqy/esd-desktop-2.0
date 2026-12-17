@@ -23,7 +23,8 @@
 
 const net = require('net');
 const path = require('path');
-const fs = require('fs');
+// 阶段 1：日志落盘复用 core/command-log.js（纯搬移，日志格式与回调语义不变）。
+const { appendFanLogLine } = require('../core/command-log.js');
 
 /** Modbus CRC16（低字节在前），与 serial-worker.js 中算法一致。 */
 function modbusCrc16(buf) {
@@ -331,13 +332,8 @@ class TcpFanTransport {
                  ' | TCP ' + this.host + ':' + this.port +
                  (ok ? ' | 已发送' : ' | 发送失败：' + (error || '')) + '\n';
 
-    let logError = null;
-    try {
-      fs.mkdirSync(this.logDir, { recursive: true });
-      fs.appendFileSync(this.logPath, line, 'utf8');
-    } catch (e) {
-      logError = e.message;
-    }
+    // 阶段 1：落盘样板抽到 core/command-log.js，行为与格式不变。
+    const logError = appendFanLogLine(this.logDir, line, this.logPath);
     if (logError) entry.error = (entry.error ? entry.error + '；' : '') + '日志写入失败：' + logError;
 
     if (this.onCommandLog) {
