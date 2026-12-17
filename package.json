@@ -1,6 +1,6 @@
 {
   "name": "esd-desktop",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "静电传感器实时数据展示桌面工具 2.0（风机联动模拟演示版）",
   "main": "main.js",
   "scripts": {
