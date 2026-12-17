@@ -434,7 +434,7 @@ if(api){
     const el = $('cfgError');
     if(el){ el.textContent = ''; el.hidden = true; }
   }
-  $('alarmBtn').onclick   = () => { unlockAudio(); api.getAlarmConfig(); openDialog(); };
+  $('alarmBtn').onclick   = () => { unlockAudio(); if(api.getAlarmConfig) api.getAlarmConfig().then(alarmFillForm).catch(function(){}); openDialog(); };
   $('cfgCancel').onclick  = () => closeDialog();
   $('alarmMask').onclick  = e => { if(e.target === $('alarmMask')) closeDialog(); };
   $('cfgTest').onclick=()=>{ playAlarm(3); };   // 试听红色三连音；点击本身即手势，无需 unlock
@@ -463,7 +463,9 @@ if(api){
     tip.classList.add('show');
     setTimeout(()=>{ tip.classList.remove('show'); tip.textContent='✓ 已保存'; }, 1800);
   };
-  api.onAlarmConfig(cfg=>{
+  // 表单回显：广播（保存/重置后）与打开弹窗时的 GET 返回值共用。
+  // 阶段 2 起 GET 走 invoke/handle，不再 reply 到广播频道，必须取返回值回显。
+  function alarmFillForm(cfg){
     if(!cfg) return;
     $('cfgBeep').checked = !!cfg.beep;
     $('cfgT1').value = cfg.t1;
@@ -471,7 +473,8 @@ if(api){
     $('cfgT3').value = cfg.t3;
     alarmCfg = cfg;
     updateArcGradient(cfg);   // 色带分界跟随报警阈值
-  });
+  }
+  api.onAlarmConfig(alarmFillForm);
   api.onBeep(info=>playAlarm(info && info.level));   // 主进程判级后推送的蜂鸣指令，带等级
 
   // ===== 继电器设置弹层（IP/端口/DO 路号，主进程热切换）=====
@@ -485,10 +488,21 @@ if(api){
     const el = $('relayError'); if(!el) return;
     el.textContent = msg; el.hidden = false; $('relayHost').focus();
   }
+  // 表单回显：主进程广播（保存后/启动时）与打开弹窗时的 GET 返回值共用同一套填充。
+  // 阶段 2 起 GET 走 invoke/handle，不再 reply 到广播频道，必须取返回值回显。
+  function relayFillForm(cfg){
+    if(!cfg) return;
+    $('relayEnabled').checked = !!cfg.enabled;
+    $('relayHost').value = cfg.host;
+    $('relayPort').value = cfg.port;
+    $('relayDo').value = cfg.doIndex;
+    $('relaySlave').value = cfg.slaveId;
+    $('relayInvert').checked = !!cfg.invertLogic;
+  }
   function openRelayDialog(){
     relayLastFocused = document.activeElement;
     relayClearMsg();
-    api.fanRelayGetConfig();
+    if(api.fanRelayGetConfig) api.fanRelayGetConfig().then(relayFillForm).catch(function(){});
     $('relayMask').classList.add('show');
     $('relayMask').setAttribute('aria-hidden','false');
     requestAnimationFrame(()=>$('relayHost').focus());
@@ -558,15 +572,7 @@ if(api){
     tip.classList.add('show');
     setTimeout(()=>tip.classList.remove('show'), 1800);
   };
-  api.onFanRelayConfig(cfg=>{
-    if(!cfg) return;
-    $('relayEnabled').checked = !!cfg.enabled;
-    $('relayHost').value = cfg.host;
-    $('relayPort').value = cfg.port;
-    $('relayDo').value = cfg.doIndex;
-    $('relaySlave').value = cfg.slaveId;
-    $('relayInvert').checked = !!cfg.invertLogic;
-  });
+  api.onFanRelayConfig(relayFillForm);
 
   // ===== 风机阈值设置弹层（启动线/停止线）=====
   let thresholdLastFocused = null;
@@ -582,7 +588,7 @@ if(api){
   function openThresholdDialog(){
     thresholdLastFocused = document.activeElement;
     thresholdClearMsg();
-    if(api.fanThresholdGet) api.fanThresholdGet();
+    if(api.fanThresholdGet) api.fanThresholdGet().then(thresholdFillForm).catch(function(){});
     $('thresholdMask').classList.add('show');
     $('thresholdMask').setAttribute('aria-hidden','false');
     requestAnimationFrame(()=>$('fanStartInput').focus());
@@ -626,7 +632,9 @@ if(api){
     api.fanThresholdReset();
     thresholdShowSaved();
   };
-  api.onFanThreshold(cfg=>{
+  // 表单回显：广播（保存/复位后）与打开弹窗时的 GET 返回值共用。
+  // 阶段 2 起 GET 走 invoke/handle，不再 reply 到广播频道，必须取返回值回显。
+  function thresholdFillForm(cfg){
     if(!cfg) return;
     $('fanStartInput').value = cfg.startV;
     $('fanStopInput').value = cfg.stopV;
@@ -636,8 +644,9 @@ if(api){
     }else{
       info.textContent = '当前跟随报警红色阈值（' + cfg.followStartV + ' / ' + cfg.followStopV + ' V）· 手改并保存后转为独立';
     }
-  });
-  if(api.fanThresholdGet) api.fanThresholdGet();   // 初始拉取一次
+  }
+  api.onFanThreshold(thresholdFillForm);
+  if(api.fanThresholdGet) api.fanThresholdGet().then(thresholdFillForm).catch(function(){});   // 初始拉取一次
 
   // ===== P1-4 / P2-5 风机状态渲染（只读主进程 getState() 快照）=====
   const MODE_LABEL = { auto:'自动', 'manual-on':'强开', 'manual-off':'强关' };
