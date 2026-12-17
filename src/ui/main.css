@@ -1,0 +1,203 @@
+  :root{
+    --bg:#061326; --panel:rgba(10,32,62,.72); --panel-line:#1d5b9e;
+    --cyan:#00d9ff; --cyan-dim:#1e86c9;
+    --ok:#26f5a5;       /* 唯一绿：已连接 / 已保存 / 风机运行 */
+    --normal:#00d9ff;   /* 电压 0 级：仪表读数 / 悬浮数字 / 状态卡"正常"文字与圆点 */
+    --amber:#ffd23f; --orange:#ff9f40; --red:#ff6273;
+    --txt:#d8ecff; --txt-dim:#7fa8d4;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--txt);font-family:"Microsoft YaHei","Segoe UI",sans-serif;
+       height:100vh;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center}
+  body::before{content:"";position:absolute;inset:0;pointer-events:none;
+    background:radial-gradient(ellipse at 50% 0%,rgba(0,90,180,.18),transparent 60%)}
+  audio{display:none}
+  /* 方案 A：版面固定 1087×668 CSS px 并由 body 居中；窗口最大化/拖大后只多出深色留边，
+     主进程按内容区等比重算 zoom，任何工作区宽高比下版面内部比例都不变。 */
+  .screen{display:flex;flex-direction:column;width:1087px;height:668px;flex:none;
+    padding:12px 16px 14px;position:relative;z-index:1;gap:10px}
+  /* 双模式：常态（含拖动放大未最大化）与「界面高度过于小」的过扁窗口保持上面的等比版式；
+     仅最大化/全屏且宽高比不过大时主进程推送 dynamic，版面填满视口无留边：
+     .conn 的 flex-wrap 自然摆列撑开，.main 的 1.1fr 1fr 按现有比例动态伸缩，
+     字号仍由主进程 zoom 等比放大（两套模式共用同一 zoom 公式，切换无跳变）。 */
+  body.dynamic .screen{width:100%;height:100%}
+  body.dynamic .chart-panel{height:clamp(140px,24.5vh,240px)}
+  body.dynamic .gauge-wrap{width:min(100%,161cqh)}
+
+  /* 顶部标题栏 */
+  .head{display:flex;align-items:center;justify-content:space-between;flex:none}
+  .head h1{font-size:20px;letter-spacing:3px;color:#eaf6ff;font-weight:700}
+  .head .sub{font-size:11px;color:var(--txt-dim);letter-spacing:1px;margin-top:2px}
+  .head .st{display:flex;align-items:center;gap:8px;font-size:12px}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--txt-dim);display:inline-block}
+  .dot.on{background:var(--ok);box-shadow:0 0 10px var(--ok)}
+  .dot.err{background:var(--red);box-shadow:0 0 10px var(--red)}
+
+  /* 连接控制栏 */
+  .conn{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--panel);
+    border:1px solid var(--panel-line);border-radius:6px;padding:8px 14px;flex:none}
+  /* P1-1/P2-9 瞬时提示 toast：顶部居中悬浮浮层不占布局，淡入淡出，可见 6s + 最近 3 条可回看 */
+  .notice{position:absolute;top:16px;left:50%;z-index:60;
+    display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+    max-width:min(680px,92%);padding:8px 14px;border:1px solid rgba(255,98,115,.55);border-radius:8px;
+    background:rgba(74,14,28,.94);color:#ffd7dd;font-size:12px;
+    box-shadow:0 10px 32px rgba(0,0,0,.5);backdrop-filter:blur(3px);
+    opacity:0;visibility:hidden;transform:translate(-50%,-10px);
+    transition:opacity .25s ease,transform .25s ease,visibility .25s}
+  .notice.show{opacity:1;visibility:visible;transform:translate(-50%,0)}
+  .notice[hidden]{display:none}
+  .notice.info{border-color:rgba(0,217,255,.55);background:rgba(4,26,48,.94);color:#cdefff}
+  /* 黄色警告条：传感器读超时等链路降级提示，持续存在直到数据帧恢复 */
+  .notice.warn{border-color:rgba(255,210,63,.65);background:rgba(58,44,4,.94);color:#ffe9a8}
+  .notice.warn .notice-ico{background:#ffd23f;color:#241a02}
+  .notice-ico{flex:none;width:16px;height:16px;border-radius:50%;
+    background:var(--red);color:#1a0a10;font-weight:700;font-size:11px;
+    display:inline-flex;align-items:center;justify-content:center}
+  .notice.info .notice-ico{background:var(--cyan);color:#04121f}
+  .notice-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .notice-close{flex:none;border:0;background:transparent;color:inherit;
+    cursor:pointer;font-size:15px;line-height:1;padding:3px 6px;font-family:inherit}
+  .notice-close:focus-visible{outline:2px solid var(--cyan);outline-offset:1px}
+  .conn .item{display:flex;align-items:center;gap:6px}
+  .conn label{font-size:12px;color:var(--txt-dim);white-space:nowrap}
+  .conn select,.conn input{background:rgba(8,28,56,.8);border:1px solid var(--cyan-dim);color:var(--txt);
+    border-radius:4px;padding:6px 8px;font-size:12px;font-family:inherit;outline:none;min-width:90px}
+  .conn select:focus,.conn input:focus{border-color:var(--cyan)}
+  .conn input[type=number]{width:80px}
+  .conn .csv-opt{display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
+  .conn .csv-opt input{width:15px;height:15px;min-width:15px;accent-color:var(--cyan);cursor:pointer}
+  .conn .csv-opt label{font-size:12px;color:var(--txt);cursor:pointer}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;
+    background:linear-gradient(180deg,rgba(0,217,255,.25),rgba(0,134,201,.15));
+    border:1px solid var(--cyan);border-radius:4px;color:#fff;padding:7px 15px;font-size:12.5px;
+    cursor:pointer;font-family:inherit;transition:.2s;white-space:nowrap}
+  .btn:hover{background:rgba(0,217,255,.35)}
+  .btn:disabled{opacity:.4;cursor:not-allowed}
+  .btn:focus-visible,.conn select:focus-visible,.conn input:focus-visible,
+  .dlg input:focus-visible,.dlg button:focus-visible{
+    outline:2px solid var(--cyan);outline-offset:2px
+  }
+  .btn:focus:not(:focus-visible),.conn input:focus:not(:focus-visible){outline:none}
+  .btn .ico{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.4}
+  .btn.stop{border-color:var(--red);background:rgba(255,98,115,.15)}
+  /* 开始/停止图标改用 CSS 方块绘制：随 flex 自动垂直居中，避免 ● ■ 字形基线偏移 */
+  .btn.run::before,.btn.stop::before{content:"";flex:none;width:7px;height:7px;background:currentColor}
+  .btn.run::before{border-radius:50%}
+  .btn.stop::before{border-radius:1px}
+  .btn.run.busy::before{display:none}
+  .btn.ghost{border-color:var(--cyan-dim);background:rgba(8,28,56,.6)}
+  /* 危险/幽灵按钮 hover 反馈；:not(:disabled) 保证禁用态划过不误显可点 */
+  .btn.stop:hover:not(:disabled){background:rgba(255,98,115,.28);border-color:var(--red)}
+  .btn.ghost:hover:not(:disabled){background:rgba(8,28,56,.85);border-color:var(--cyan)}
+  .conn .sep{width:1px;height:24px;background:var(--panel-line)}
+  .conn .hint{font-size:11px;color:var(--txt-dim);margin-left:auto}
+  .conn .conn-group{display:flex;align-items:center;gap:12px}
+  .conn .conn-group[hidden]{display:none}
+  .conn input[type=text].tcp-ip{width:132px}
+  .conn .tcp-test-badge{font-size:11px;white-space:nowrap}
+  .conn .tcp-test-badge.ok{color:var(--ok)}
+  .conn .tcp-test-badge.fail{color:var(--red)}
+
+  /* 主区 */
+  .main{display:grid;grid-template-columns:1.1fr 1fr;gap:12px;flex:1;min-height:0}
+  .panel{background:var(--panel);border:1px solid var(--panel-line);border-radius:6px;
+    position:relative;padding:12px 14px;box-shadow:inset 0 0 24px rgba(0,110,200,.12);min-height:0;
+    display:flex;flex-direction:column}
+  .panel h2{font-size:13px;color:var(--cyan);letter-spacing:1px;margin-bottom:6px;
+    padding-left:9px;border-left:3px solid var(--cyan);display:flex;justify-content:space-between;align-items:center;flex:none}
+  .panel h2 small{font-size:11px;color:var(--txt-dim);font-weight:400}
+
+  /* 仪表盘区：弧形图居中独占。
+     收紧 viewBox 到 10 28 310 192（裁掉原 330×250 的上下留白），视觉放大约 30%。
+     仍按容器高度约束宽度：SVG 比例 310:192≈1.615，故用 161cqh 占满可用高度。 */
+  .gauge-area{display:flex;align-items:center;justify-content:center;flex:1;min-height:0;
+    overflow:hidden;container-type:size}
+  .gauge-wrap{position:relative;flex:none;aspect-ratio:310 / 192;max-height:100%;
+    width:min(100%,440px);                 /* 旧内核兜底 */
+    width:min(100%,440px,161cqh)}          /* 161cqh = 容器高度×1.615，SVG 恰好占满可用高度 */
+  .gauge-wrap svg{width:100%;height:100%;display:block}
+  .gauge-num{position:absolute;bottom:2%;left:0;right:0;text-align:center;
+    line-height:1.1;white-space:nowrap;pointer-events:none}
+  .gauge-num b{font-family:Consolas,monospace;font-size:34px;font-size:clamp(22px,12cqh,38px);
+    color:var(--normal);font-variant-numeric:tabular-nums}
+  .gauge-num span{font-size:14px;font-size:clamp(10px,4.6cqh,15px);color:var(--txt-dim)}
+
+  /* 设备状态：预警等级/温度/湿度/最新时间 2×2 网格 */
+  .status-col{display:flex;flex-direction:column;gap:10px;flex:1;min-height:0}
+  .kvlist{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;
+    gap:6px;flex:1;min-height:0}
+  .kvrow{display:flex;flex-direction:column;justify-content:center;gap:4px;padding:8px 12px;overflow:hidden;
+    background:rgba(8,28,56,.5);border-radius:5px;border-left:3px solid var(--normal)}
+  .kvrow.lv0{border-left-color:var(--normal)}
+  .kvrow.lv1{border-left-color:var(--amber)}
+  .kvrow.lv2{border-left-color:var(--orange)}
+  .kvrow.lv3{border-left-color:var(--red)}
+  .kvrow span{font-size:11px;color:var(--txt-dim)}
+  .kvrow b{font-size:18px;font-weight:700;color:var(--txt);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .kvrow b.normal{color:var(--normal)}.kvrow b.warn{color:var(--amber)}
+  .kvrow b.warn2{color:var(--orange)}.kvrow b.alarm{color:var(--red)}
+  /* P1-4 风机联动行 */
+  .fanbar{flex:none;border:1px solid var(--panel-line);border-radius:5px;
+    background:rgba(8,28,56,.5);padding:7px 10px;display:flex;flex-direction:column;gap:5px}
+  .fanbar-top{display:flex;align-items:center;gap:8px;font-size:11.5px}
+  .fanbar-label{color:var(--txt-dim);flex:none}
+  .fanbar-state{font-size:13px;color:var(--txt);flex:none}
+  .fanbar-state.on{color:var(--ok)}
+  .fanbar-state.fault{color:var(--red)}
+  .fanbar-state.pending{color:var(--amber)}
+  .fanbar-reason{color:var(--txt-dim);flex:1;min-width:0;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .fanbar-meta{display:flex;gap:14px;font-size:10.5px;color:var(--txt-dim);align-items:center}
+  .fanbar-meta b{color:var(--txt);font-variant-numeric:tabular-nums}
+  .hwstate{font-size:10.5px;color:var(--txt-dim);border:1px solid var(--panel-line);
+    border-radius:3px;padding:1px 6px;white-space:nowrap}
+  .hwstate.hw-on{color:var(--ok);border-color:var(--ok)}
+  .hwstate.hw-off{color:var(--txt-dim)}
+  .hwstate.hw-fail{color:var(--amber);border-color:var(--amber)}
+  .hwstate.hw-mismatch{color:var(--red);border-color:var(--red);background:rgba(255,80,80,.10)}
+  .fanbar-acts{display:flex;gap:6px}
+  .fanbar-acts .btn{padding:4px 9px;font-size:11px}
+  /* .btn 自身 display:inline-flex 会覆盖 UA 的 [hidden]，需显式规则让隐藏生效 */
+  .fanbar-acts .btn[hidden]{display:none}
+  .fanbar-acts .fanmode.active{border-color:var(--ok);color:var(--ok);
+    background:rgba(38,245,165,.10)}
+  /* 曲线区：固定 CSS 视口 1087×668 下连接栏会折成两行，曲线高度收到 164px，
+     保证上方状态面板（2×2 指标 + 风机联动）有足够高度，指标行不再压到风机栏上 */
+  .chart-panel{flex:none;height:164px}
+  .chart{width:100%;height:calc(100% - 28px)}
+
+  .foot{flex:none;text-align:center;font-size:10.5px;color:var(--txt-dim)}
+
+  /* 报警设置按钮 + 弹层 */
+  .btn.setting{border-color:var(--amber);background:rgba(255,210,63,.10);color:#ffe9a8}
+  .btn.setting:hover{background:rgba(255,210,63,.22)}
+  /* 报警设置弹层 */
+  .mask{position:fixed;inset:0;background:rgba(2,10,24,.78);display:none;align-items:center;
+    justify-content:center;z-index:50;backdrop-filter:blur(2px)}
+  .mask.show{display:flex}
+  .dlg{width:430px;max-width:92%;background:linear-gradient(160deg,rgba(12,38,72,.98),rgba(6,20,42,.98));
+    border:1px solid var(--cyan-dim);border-radius:10px;padding:20px 22px;
+    box-shadow:0 12px 48px rgba(0,0,0,.6),inset 0 0 30px rgba(0,110,200,.12)}
+  .dlg h3{font-size:15px;color:var(--cyan);letter-spacing:1px;margin-bottom:6px;
+    padding-left:9px;border-left:3px solid var(--cyan)}
+  .dlg .desc{font-size:11.5px;line-height:1.6;color:var(--txt-dim);margin-bottom:14px;padding-left:9px}
+  .dlg .row{display:flex;align-items:center;justify-content:space-between;gap:12px;
+    padding:9px 0;border-top:1px solid rgba(30,134,201,.22)}
+  .dlg .row:has(input[type=number]){column-gap:0}
+  .dlg .row .lbl{font-size:12.5px;color:var(--txt);display:flex;flex-direction:column;gap:3px}
+  .dlg .row .lbl small{font-size:10.5px;color:var(--txt-dim);font-weight:400}
+  .dlg .row input[type=number]{width:92px;background:rgba(8,28,56,.9);border:1px solid var(--cyan-dim);
+    color:var(--txt);border-radius:4px;padding:5px 8px;font-size:12.5px;font-family:inherit;outline:none;text-align:right;
+    margin-left:auto;margin-right:5px;flex:none}
+  .dlg .row input[type=number]:focus{border-color:var(--cyan)}
+  .dlg .beep{display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;font-size:12.5px}
+  .dlg .beep input{width:16px;height:16px;accent-color:var(--cyan);cursor:pointer}
+  .dlg .acts{display:flex;align-items:center;justify-content:flex-end;gap:10px;
+    margin-top:16px;padding-top:14px;border-top:1px solid rgba(30,134,201,.22)}
+  .dlg .saved{font-size:11.5px;color:var(--ok);margin-right:auto;white-space:nowrap;opacity:0;transition:opacity .2s}
+  .dlg .saved.show{opacity:1}
+  /* P2-3 弹层内联错误（role=alert，替代 alert()） */
+  .dlg-error{margin:10px 0 0;color:var(--red);font-size:11.5px;
+    padding-left:9px;border-left:2px solid var(--red)}
+  .dlg-error[hidden]{display:none}
+  @media(max-width:1000px){.main{grid-template-columns:1fr}.gauge-wrap{flex-basis:45%}}
